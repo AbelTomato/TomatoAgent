@@ -1,0 +1,265 @@
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+import aiosqlite
+
+from .models import RepositoryBinding, RepoSnapshot, Trigger, TriggerReceipt, WorkItem
+
+
+class GitHubRepositoryConflict(RuntimeError):
+    """A stable GitHub identity was reused with incompatible data."""
+
+
+class GitHubRepositoryStore:
+    def __init__(self, database_path: str | Path):
+        self.database_path = Path(database_path)
+
+    async def init(self) -> None:
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.database_path) as db:
+            await db.execute("PRAGMA foreign_keys=ON")
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.executescript("""
+                CREATE TABLE IF NOT EXISTS github_schema_migrations (
+                    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS github_repositories (
+                    repo_id TEXT PRIMARY KEY,
+                    repository TEXT NOT NULL UNIQUE,
+                    project_id TEXT NOT NULL REFERENCES desktop_project_metadata(project_id) ON DELETE RESTRICT,
+                    workspace_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS github_repo_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    repo_id TEXT NOT NULL REFERENCES github_repositories(repo_id) ON DELETE RESTRICT,
+                    commit_sha TEXT NOT NULL,
+                    tree_sha TEXT NOT NULL,
+                    profile_schema_version INTEGER NOT NULL,
+                    profile_json TEXT NOT NULL,
+                    profile_digest TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(repo_id, commit_sha, tree_sha, profile_schema_version)
+                );
+                CREATE TABLE IF NOT EXISTS github_work_items (
+                    work_item_id TEXT PRIMARY KEY,
+                    repo_id TEXT NOT NULL REFERENCES github_repositories(repo_id) ON DELETE RESTRICT,
+                    thread_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    session_id TEXT REFERENCES sessions(id) ON DELETE RESTRICT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(repo_id, thread_key)
+                );
+                CREATE TABLE IF NOT EXISTS github_triggers (
+                    trigger_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL,
+                    external_event_id TEXT,
+                    client_request_id TEXT,
+                    repo_id TEXT NOT NULL REFERENCES github_repositories(repo_id) ON DELETE RESTRICT,
+                    thread_key TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    work_item_id TEXT NOT NULL REFERENCES github_work_items(work_item_id) ON DELETE RESTRICT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    UNIQUE(source, dedupe_key)
+                );
+                INSERT OR IGNORE INTO github_schema_migrations(version, applied_at)
+                    VALUES (1, strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'));
+            """)
+            await db.commit()
+
+    async def bind_repository(self, record: RepositoryBinding) -> RepositoryBinding:
+        now = _now()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT repo_id,repository,project_id,workspace_id FROM github_repositories WHERE repo_id=? OR repository=?",
+                (record.repo_id, record.repository),
+            )).fetchone()
+            if row:
+                existing = RepositoryBinding(repo_id=row[0], repository=row[1], project_id=row[2], workspace_id=row[3])
+                if existing != record:
+                    raise GitHubRepositoryConflict("repository_binding_conflict")
+                return existing
+            if not await (await db.execute(
+                "SELECT 1 FROM desktop_project_metadata WHERE project_id=?", (record.project_id,)
+            )).fetchone():
+                raise KeyError(f"Project not found: {record.project_id}")
+            if not await (await db.execute(
+                "SELECT 1 FROM project_directories WHERE project_id=? AND workspace_id=?",
+                (record.project_id, record.workspace_id),
+            )).fetchone():
+                raise KeyError(f"Workspace not registered for project: {record.workspace_id}")
+            await db.execute(
+                "INSERT INTO github_repositories(repo_id,repository,project_id,workspace_id,created_at) VALUES(?,?,?,?,?)",
+                (record.repo_id, record.repository, record.project_id, record.workspace_id, now),
+            )
+        return record
+
+    async def get_repository(self, repo_id: str) -> RepositoryBinding | None:
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT repo_id,repository,project_id,workspace_id FROM github_repositories WHERE repo_id=?",
+                (repo_id,),
+            )).fetchone()
+        return RepositoryBinding(repo_id=row[0], repository=row[1], project_id=row[2], workspace_id=row[3]) if row else None
+
+    async def upsert_snapshot(self, snapshot: RepoSnapshot) -> RepoSnapshot:
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT snapshot_id,profile_json,profile_digest,created_at FROM github_repo_snapshots "
+                "WHERE repo_id=? AND commit_sha=? AND tree_sha=? AND profile_schema_version=?",
+                (snapshot.repo_id, snapshot.commit_sha, snapshot.tree_sha, snapshot.profile_schema_version),
+            )).fetchone()
+            if row:
+                if json.loads(row[1]) != snapshot.profile or row[2] != snapshot.profile_digest:
+                    raise GitHubRepositoryConflict("snapshot_identity_conflict")
+                return RepoSnapshot(**(snapshot.model_dump() | {"snapshot_id": row[0], "profile": json.loads(row[1]),
+                                                        "profile_digest": row[2], "created_at": _parse_datetime(row[3])}))
+            await db.execute(
+                "INSERT INTO github_repo_snapshots VALUES(?,?,?,?,?,?,?,?)",
+                (snapshot.snapshot_id, snapshot.repo_id, snapshot.commit_sha, snapshot.tree_sha,
+                 snapshot.profile_schema_version, _json(snapshot.profile), snapshot.profile_digest,
+                 _datetime(snapshot.created_at)),
+            )
+        return snapshot
+
+    async def create_or_get_work_item(self, repo_id: str, thread_key: str, kind: str, title: str) -> WorkItem:
+        now = _now()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,created_at,updated_at "
+                "FROM github_work_items WHERE repo_id=? AND thread_key=?", (repo_id, thread_key),
+            )).fetchone()
+            if row:
+                if row[3] != kind:
+                    raise GitHubRepositoryConflict("work_item_kind_conflict")
+                return _work_item(row)
+            item = WorkItem(work_item_id=str(uuid4()), repo_id=repo_id, thread_key=thread_key,
+                            kind=kind, title=title, status="open", session_id=None,
+                            created_at=_parse_datetime(now), updated_at=_parse_datetime(now))
+            await db.execute(
+                "INSERT INTO github_work_items(work_item_id,repo_id,thread_key,kind,title,status,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,'open',?,?)",
+                (item.work_item_id, repo_id, thread_key, kind, title, now, now),
+            )
+        return item
+
+    async def enqueue_trigger(self, trigger: Trigger) -> TriggerReceipt:
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            prior = await (await db.execute(
+                "SELECT trigger_id,work_item_id,status,received_at FROM github_triggers WHERE source=? AND dedupe_key=?",
+                (trigger.source, trigger.dedupe_key),
+            )).fetchone()
+            if prior:
+                return TriggerReceipt(trigger_id=prior[0], work_item_id=prior[1], status=prior[2],
+                                      created_at=_parse_datetime(prior[3]))
+            same_id = await (await db.execute(
+                "SELECT source,dedupe_key,repo_id,thread_key,event_type,payload_json FROM github_triggers WHERE trigger_id=?",
+                (trigger.trigger_id,),
+            )).fetchone()
+            if same_id:
+                if same_id != (trigger.source, trigger.dedupe_key, trigger.repo_id, trigger.thread_key,
+                               trigger.event_type, _json(trigger.payload)):
+                    raise GitHubRepositoryConflict("trigger_id_conflict")
+                row = await (await db.execute(
+                    "SELECT trigger_id,work_item_id,status,received_at FROM github_triggers WHERE trigger_id=?",
+                    (trigger.trigger_id,),
+                )).fetchone()
+                return TriggerReceipt(trigger_id=row[0], work_item_id=row[1], status=row[2],
+                                      created_at=_parse_datetime(row[3]))
+            if not await (await db.execute("SELECT 1 FROM github_repositories WHERE repo_id=?", (trigger.repo_id,))).fetchone():
+                raise KeyError(f"Repository not found: {trigger.repo_id}")
+            item_row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,created_at,updated_at "
+                "FROM github_work_items WHERE repo_id=? AND thread_key=?",
+                (trigger.repo_id, trigger.thread_key),
+            )).fetchone()
+            if item_row is None:
+                now = _now()
+                item = WorkItem(work_item_id=str(uuid4()), repo_id=trigger.repo_id,
+                                thread_key=trigger.thread_key, kind=_kind_for_thread(trigger.thread_key),
+                                title=trigger.event_type, status="open", session_id=None,
+                                created_at=_parse_datetime(now), updated_at=_parse_datetime(now))
+                await db.execute(
+                    "INSERT INTO github_work_items(work_item_id,repo_id,thread_key,kind,title,status,created_at,updated_at) "
+                    "VALUES(?,?,?,?,?,'open',?,?)",
+                    (item.work_item_id, item.repo_id, item.thread_key, item.kind, item.title, now, now),
+                )
+                item_row = (item.work_item_id, item.repo_id, item.thread_key, item.kind, item.title,
+                            item.status, None, now, now)
+            item = _work_item(item_row)
+            await db.execute(
+                "INSERT INTO github_triggers(trigger_id,source,dedupe_key,external_event_id,client_request_id,repo_id,"
+                "thread_key,event_type,occurred_at,received_at,payload_json,schema_version,work_item_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (trigger.trigger_id, trigger.source, trigger.dedupe_key, trigger.external_event_id,
+                 trigger.client_request_id, trigger.repo_id, trigger.thread_key, trigger.event_type,
+                 _datetime(trigger.occurred_at), _datetime(trigger.received_at), _json(trigger.payload),
+                 trigger.schema_version, item.work_item_id),
+            )
+        return TriggerReceipt(trigger_id=trigger.trigger_id, work_item_id=item.work_item_id,
+                              status="pending", created_at=trigger.received_at)
+
+    def _connect(self):
+        return _Connection(self.database_path)
+
+
+class _Connection:
+    def __init__(self, path):
+        self.path = path
+        self.db = None
+
+    async def __aenter__(self):
+        self.db = await aiosqlite.connect(self.path)
+        await self.db.execute("PRAGMA foreign_keys=ON")
+        await self.db.execute("PRAGMA busy_timeout=5000")
+        return self.db
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            await self.db.commit()
+        else:
+            await self.db.rollback()
+        await self.db.close()
+
+
+def _kind_for_thread(thread_key):
+    if thread_key.startswith("github-pr:"):
+        return "pull_request"
+    if thread_key.startswith("github-issue:"):
+        return "issue"
+    return "finding"
+
+
+def _work_item(row):
+    return WorkItem(work_item_id=row[0], repo_id=row[1], thread_key=row[2], kind=row[3], title=row[4],
+                    status=row[5], session_id=row[6], created_at=_parse_datetime(row[7]), updated_at=_parse_datetime(row[8]))
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _datetime(value):
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_datetime(value):
+    return datetime.fromisoformat(value)
