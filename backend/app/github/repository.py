@@ -166,7 +166,19 @@ class GitHubRepositoryStore:
                 if row[3] != kind:
                     raise GitHubRepositoryConflict("work_item_kind_conflict")
                 if snapshot_id is not None and row[9] != snapshot_id:
-                    raise GitHubRepositoryConflict("work_item_snapshot_conflict")
+                    if row[9] is not None:
+                        raise GitHubRepositoryConflict("work_item_snapshot_conflict")
+                    snapshot = await (await db.execute(
+                        "SELECT repo_id,commit_sha,profile_digest FROM github_repo_snapshots WHERE snapshot_id=?",
+                        (snapshot_id,))).fetchone()
+                    if snapshot is None or snapshot[0] != repo_id:
+                        raise GitHubRepositoryConflict("snapshot_not_found")
+                    await db.execute(
+                        "UPDATE github_work_items SET snapshot_id=?,commit_sha=?,profile_digest=?,version=version+1,updated_at=? WHERE work_item_id=?",
+                        (snapshot_id, snapshot[1], snapshot[2], now, row[0]))
+                    row = await (await db.execute(
+                        "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at FROM github_work_items WHERE work_item_id=?",
+                        (row[0],))).fetchone()
                 return _work_item(row)
             snapshot = None
             if snapshot_id is not None:
