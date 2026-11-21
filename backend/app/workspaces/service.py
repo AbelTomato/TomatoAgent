@@ -175,7 +175,8 @@ class WorkspaceService:
         record = WorkspaceRecord(
             workspace_id=workspace_id, repo_path=repo, metadata_path=directory / "metadata.json"
         )
-        metadata = {"workspace_id": workspace_id, "mode": "managed", "status": "active", "baseline": {},
+        metadata = {"workspace_id": workspace_id, "mode": "managed", "status": "active",
+                    "source_repo_path": str(source) if source is not None else None, "baseline": {},
                     "artifact_refs": [], "events": []}
         record.metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
         # Links are preserved without following them; all operations reject them.

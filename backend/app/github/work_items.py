@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import aiosqlite
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
@@ -93,10 +94,29 @@ class WorkItemService:
                 session_id = uuid4()
                 item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
             elif item.binding_state != "session_binding_pending":
-                item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
+                try:
+                    item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
+                except GitHubRepositoryConflict as exc:
+                    if str(exc) != "work_item_version_conflict":
+                        raise
+                    item = await self.repository.get_work_item(work_item_id)
+                    if item is None:
+                        raise KeyError("work_item_not_found")
+                    if item.session_id:
+                        existing = await self.sessions.get_session(UUID(item.session_id))
+                        if existing is not None and existing.status != "deleted":
+                            return existing
+                    if item.binding_state != "session_binding_pending" or not item.pending_session_id:
+                        raise
+                    session_id = UUID(item.pending_session_id)
             existing_pending = await self.sessions.get_session(session_id)
             if existing_pending is None:
-                await self.sessions.create_session(metadata, session_id=session_id)
+                try:
+                    await self.sessions.create_session(metadata, session_id=session_id)
+                except aiosqlite.IntegrityError:
+                    existing_pending = await self.sessions.get_session(session_id)
+                    if existing_pending is None or existing_pending.status == "deleted":
+                        raise
             try:
                 bound = await self.repository.bind_work_item_session(
                     item.work_item_id, str(session_id), expected_version=item.version
@@ -163,6 +183,21 @@ class WorkItemService:
                 raise ValueError("workspace_not_found") from exc
             if record.mode != "managed":
                 raise ValueError("original_workspace_forbidden")
+            try:
+                metadata_path, metadata = self.workspaces.repository.load(run.workspace_id)
+                try:
+                    original = await self.workspaces.get(binding.workspace_id) if binding else None
+                except (KeyError, ValueError, OSError):
+                    original = None
+                source_path = metadata.get("source_repo_path")
+                if original is None or not source_path or str(original.repo_path) != source_path:
+                    raise ValueError("workspace_repository_mismatch")
+            except ValueError:
+                raise
+            except (KeyError, OSError) as exc:
+                raise ValueError("workspace_not_found") from exc
+        else:
+            raise ValueError("managed_workspace_required")
         try:
             return await self.repository.attach_work_item_run(
                 work_item_id, str(run_id), expected_version=expected_version

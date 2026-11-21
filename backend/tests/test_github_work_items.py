@@ -28,17 +28,35 @@ async def services(tmp_path):
             """
         )
         await db.commit()
+    workspaces = WorkspaceService(tmp_path / "managed", allowed_roots=[tmp_path])
+    source_one, source_two = tmp_path / "original-repo-1", tmp_path / "original-repo-2"
+    source_one.mkdir()
+    source_two.mkdir()
+    original_one = await workspaces.register_original(source_one, selected_by_desktop=True)
+    original_two = await workspaces.register_original(source_two, selected_by_desktop=True)
+    async with aiosqlite.connect(database) as db:
+        await db.execute("DELETE FROM project_directories")
+        await db.execute("INSERT INTO project_directories VALUES ('project-1', ?)", (original_one.workspace_id,))
+        await db.execute("INSERT INTO project_directories VALUES ('project-2', ?)", (original_two.workspace_id,))
+        await db.commit()
     sessions = SessionRepository(database)
     runs = RunRepository(database)
     await sessions.init()
     await runs.init()
     github = GitHubRepositoryStore(database)
     await github.init()
-    first = RepositoryBinding(repo_id="repo-1", repository="owner/one", project_id="project-1", workspace_id="workspace-1")
-    second = RepositoryBinding(repo_id="repo-2", repository="owner/two", project_id="project-2", workspace_id="workspace-2")
+    first = RepositoryBinding(repo_id="repo-1", repository="owner/one", project_id="project-1", workspace_id=original_one.workspace_id)
+    second = RepositoryBinding(repo_id="repo-2", repository="owner/two", project_id="project-2", workspace_id=original_two.workspace_id)
     await github.bind_repository(first)
     await github.bind_repository(second)
-    return WorkItemService(github, sessions, runs=runs), github, sessions, runs
+    managed = await workspaces.create()
+    managed_repo_1 = await workspaces.create(source_one)
+    managed_repo_2 = await workspaces.create(source_two)
+    service = WorkItemService(github, sessions, runs=runs, workspaces=workspaces)
+    service.managed_workspace_id = managed.workspace_id
+    service.managed_repo_1 = managed_repo_1.workspace_id
+    service.managed_repo_2 = managed_repo_2.workspace_id
+    return service, github, sessions, runs
 
 
 @pytest.mark.asyncio
@@ -82,6 +100,15 @@ async def test_ensure_session_is_one_per_work_item_and_repo_scoped(services):
 
 
 @pytest.mark.asyncio
+async def test_separate_service_instances_concurrently_ensure_one_session(services):
+    service, github, sessions, runs = services
+    item = await service.open("repo-1", "github-pr:cross-instance", "pull_request", "Cross instance")
+    other = WorkItemService(github, sessions, runs=runs, workspaces=service.workspaces)
+    results = await asyncio.gather(service.ensure_session(item.work_item_id), other.ensure_session(item.work_item_id))
+    assert results[0].id == results[1].id
+
+
+@pytest.mark.asyncio
 async def test_ensure_session_replaces_deleted_runtime_session(services):
     service, github, sessions, _ = services
     item = await service.open("repo-1", "github-issue:deleted", "issue", "Deleted")
@@ -103,6 +130,16 @@ async def test_pending_session_binding_reconciles_after_service_restart(services
     session = await restarted.ensure_session(item.work_item_id)
     assert str(session.id) == pending_id
     assert (await github.get_work_item(item.work_item_id)).binding_state == "bound"
+
+
+@pytest.mark.asyncio
+async def test_separate_service_instances_reconcile_same_pending_session(services):
+    service, github, sessions, runs = services
+    item = await service.open("repo-1", "github-issue:pending-race", "issue", "Pending")
+    pending = await github.prepare_session_binding(item.work_item_id, str(uuid4()), expected_version=item.version)
+    second = WorkItemService(github, sessions, runs=runs, workspaces=service.workspaces)
+    results = await asyncio.gather(service.ensure_session(item.work_item_id), second.ensure_session(item.work_item_id))
+    assert results[0].id == results[1].id == UUID(pending.pending_session_id)
 
 
 @pytest.mark.asyncio
@@ -137,7 +174,7 @@ async def test_attach_run_is_versioned_and_validates_authoritative_run(services)
     item = await service.open("repo-1", "github-issue:9", "issue", "Issue")
     session = await service.ensure_session(item.work_item_id)
     item = await services[1].get_work_item(item.work_item_id)
-    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, None, "request-1")
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, service.managed_repo_1, "request-1")
     attached = await service.attach_run(item.work_item_id, str(run.id), expected_version=item.version)
     assert attached.run_id == str(run.id)
     assert attached.version == item.version + 1
@@ -160,8 +197,26 @@ async def test_attach_run_requires_authority_and_rejects_original_workspace(serv
     current = await services[1].get_work_item(item.work_item_id)
     with pytest.raises(RuntimeError, match="authoritative_run_repository_required"):
         await WorkItemService(services[1], services[2]).attach_run(item.work_item_id, "run", current.version)
-    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, "workspace-1", "request-authority")
+    binding = await services[1].get_repository(item.repo_id)
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, binding.workspace_id, "request-authority")
     with pytest.raises(ValueError, match="original_workspace_forbidden"):
+        await service.attach_run(item.work_item_id, str(run.id), expected_version=current.version)
+    other_item = await service.open("repo-1", "github-issue:no-workspace", "issue", "No workspace")
+    other_session = await service.ensure_session(other_item.work_item_id)
+    other_current = await services[1].get_work_item(other_item.work_item_id)
+    no_workspace_run = await runs.create_session_run(other_session.id, "assistant", {"message": "z"}, None, "request-no-workspace")
+    with pytest.raises(ValueError, match="managed_workspace_required"):
+        await service.attach_run(other_item.work_item_id, str(no_workspace_run.id), expected_version=other_current.version)
+
+
+@pytest.mark.asyncio
+async def test_attach_run_rejects_managed_workspace_from_other_repository(services):
+    service, _, _, runs = services
+    item = await service.open("repo-1", "github-issue:wrong-workspace", "issue", "Issue")
+    session = await service.ensure_session(item.work_item_id)
+    current = await services[1].get_work_item(item.work_item_id)
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, service.managed_repo_2, "request-wrong-workspace")
+    with pytest.raises(ValueError, match="workspace_repository_mismatch"):
         await service.attach_run(item.work_item_id, str(run.id), expected_version=current.version)
 
 
@@ -171,7 +226,7 @@ async def test_lifecycle_mapping_preserves_run_authority_and_unknown_side_effect
     item = await service.open("repo-1", "github-pr:11", "pull_request", "Lifecycle")
     session = await service.ensure_session(item.work_item_id)
     item = await services[1].get_work_item(item.work_item_id)
-    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, None, "request-11")
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, service.managed_repo_1, "request-11")
     item = await service.attach_run(item.work_item_id, str(run.id), expected_version=item.version)
     for run_status, item_status in {
         "queued": "accepted", "running": "running", "waiting": "waiting",

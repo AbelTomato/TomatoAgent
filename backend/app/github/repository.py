@@ -22,18 +22,16 @@ class GitHubRepositoryStore:
             await db.execute("PRAGMA foreign_keys=ON")
             await db.execute("PRAGMA busy_timeout=5000")
             await db.execute("BEGIN IMMEDIATE")
-            await db.executescript("""
-                CREATE TABLE IF NOT EXISTS github_schema_migrations (
-                    version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS github_repositories (
+            for statement in (
+                "CREATE TABLE IF NOT EXISTS github_schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)",
+                """CREATE TABLE IF NOT EXISTS github_repositories (
                     repo_id TEXT PRIMARY KEY,
                     repository TEXT NOT NULL UNIQUE,
                     project_id TEXT NOT NULL REFERENCES desktop_project_metadata(project_id) ON DELETE RESTRICT,
                     workspace_id TEXT NOT NULL,
                     created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS github_repo_snapshots (
+                )""",
+                """CREATE TABLE IF NOT EXISTS github_repo_snapshots (
                     snapshot_id TEXT PRIMARY KEY,
                     repo_id TEXT NOT NULL REFERENCES github_repositories(repo_id) ON DELETE RESTRICT,
                     commit_sha TEXT NOT NULL,
@@ -43,8 +41,8 @@ class GitHubRepositoryStore:
                     profile_digest TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     UNIQUE(repo_id, commit_sha, tree_sha, profile_schema_version)
-                );
-                CREATE TABLE IF NOT EXISTS github_work_items (
+                )""",
+                """CREATE TABLE IF NOT EXISTS github_work_items (
                     work_item_id TEXT PRIMARY KEY,
                     repo_id TEXT NOT NULL REFERENCES github_repositories(repo_id) ON DELETE RESTRICT,
                     thread_key TEXT NOT NULL,
@@ -62,8 +60,8 @@ class GitHubRepositoryStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(repo_id, thread_key)
-                );
-                CREATE TABLE IF NOT EXISTS github_triggers (
+                )""",
+                """CREATE TABLE IF NOT EXISTS github_triggers (
                     trigger_id TEXT PRIMARY KEY,
                     source TEXT NOT NULL,
                     dedupe_key TEXT NOT NULL,
@@ -79,10 +77,12 @@ class GitHubRepositoryStore:
                     work_item_id TEXT NOT NULL REFERENCES github_work_items(work_item_id) ON DELETE RESTRICT,
                     status TEXT NOT NULL DEFAULT 'pending',
                     UNIQUE(source, dedupe_key)
-                );
-                INSERT OR IGNORE INTO github_schema_migrations(version, applied_at)
-                    VALUES (1, strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'));
-            """)
+                )""",
+            ):
+                await db.execute(statement)
+            await db.execute(
+                "INSERT OR IGNORE INTO github_schema_migrations(version, applied_at) "
+                "VALUES (1, strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))")
             columns = {row[1] for row in await (await db.execute("PRAGMA table_info(github_work_items)")).fetchall()}
             migrations = {row[0] for row in await (await db.execute("SELECT version FROM github_schema_migrations")).fetchall()}
             if 2 not in migrations:
@@ -168,6 +168,8 @@ class GitHubRepositoryStore:
                     raise GitHubRepositoryConflict("work_item_kind_conflict")
                 if snapshot_id is not None and row[9] != snapshot_id:
                     if row[9] is not None:
+                        raise GitHubRepositoryConflict("work_item_snapshot_conflict")
+                    if row[6] is not None:
                         raise GitHubRepositoryConflict("work_item_snapshot_conflict")
                     snapshot = await (await db.execute(
                         "SELECT repo_id,commit_sha,profile_digest FROM github_repo_snapshots WHERE snapshot_id=?",
