@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.runs.models import RunRepositoryConflict
 
@@ -38,11 +38,12 @@ class WorkItemService:
         "cancelled": "rejected",
         "timed_out": "stale",
     }
-    def __init__(self, repository_store, sessions, *, runs=None, execution_worker=None):
+    def __init__(self, repository_store, sessions, *, runs=None, execution_worker=None, workspaces=None):
         self.repository = repository_store
         self.sessions = sessions
         self.runs = runs
         self.execution_worker = execution_worker
+        self.workspaces = workspaces
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._lock_guard = asyncio.Lock()
 
@@ -50,10 +51,13 @@ class WorkItemService:
         async with self._lock_guard:
             return self._session_locks.setdefault(work_item_id, asyncio.Lock())
 
-    async def open(self, repo_id: str, thread_key: str, kind: str, title: str) -> WorkItem:
+    async def open(self, repo_id: str, thread_key: str, kind: str, title: str, *, snapshot_id: str | None = None) -> WorkItem:
         if await self.repository.get_repository(repo_id) is None:
             raise KeyError("repository_not_found")
-        return await self.repository.create_or_get_work_item(repo_id, thread_key, kind, title)
+        if snapshot_id is None:
+            snapshot = await self.repository.get_latest_snapshot(repo_id) if hasattr(self.repository, "get_latest_snapshot") else None
+            snapshot_id = snapshot.snapshot_id if snapshot is not None else None
+        return await self.repository.create_or_get_work_item(repo_id, thread_key, kind, title, snapshot_id=snapshot_id)
 
     async def ensure_session(self, work_item_id: str):
         lock = await self._lock_for(work_item_id)
@@ -61,6 +65,11 @@ class WorkItemService:
             item = await self.repository.get_work_item(work_item_id)
             if item is None:
                 raise KeyError("work_item_not_found")
+            if item.snapshot_id is not None:
+                snapshot = await self.repository.get_snapshot(item.snapshot_id)
+                if snapshot is None or snapshot.repo_id != item.repo_id:
+                    await self.repository.update_work_item_status(item.work_item_id, "stale", expected_version=item.version)
+                    raise ValueError("work_item_snapshot_missing")
             if item.session_id:
                 session = await self.sessions.get_session(UUID(item.session_id))
                 if session is not None and session.status != "deleted":
@@ -72,7 +81,18 @@ class WorkItemService:
                 "github_repo_id": item.repo_id,
                 "github_thread_key": item.thread_key,
             }
-            session_id = await self.sessions.create_session(metadata)
+            if item.snapshot_id:
+                metadata.update({
+                    "github_snapshot_id": item.snapshot_id,
+                    "github_commit_sha": item.commit_sha,
+                    "github_profile_digest": item.profile_digest,
+                })
+            session_id = UUID(item.pending_session_id) if item.binding_state == "session_binding_pending" and item.pending_session_id else uuid4()
+            if item.binding_state != "session_binding_pending":
+                item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
+            existing_pending = await self.sessions.get_session(session_id)
+            if existing_pending is None:
+                await self.sessions.create_session(metadata, session_id=session_id)
             try:
                 bound = await self.repository.bind_work_item_session(
                     item.work_item_id, str(session_id), expected_version=item.version
@@ -115,17 +135,25 @@ class WorkItemService:
             return session
 
     async def attach_run(self, work_item_id: str, run_id: str, expected_version: int) -> WorkItem:
+        if self.runs is None:
+            raise RuntimeError("authoritative_run_repository_required")
         item = await self.repository.get_work_item(work_item_id)
         if item is None:
             raise KeyError("work_item_not_found")
-        if self.runs is not None:
-            run = await self.runs.get_run(run_id)
-            if run is None:
-                raise KeyError("run_not_found")
-            if item.session_id is None:
-                raise ValueError("work_item_session_required")
-            if run.session_id is None or str(run.session_id) != item.session_id:
-                raise ValueError("run_session_mismatch")
+        run = await self.runs.get_run(run_id)
+        if run is None:
+            raise KeyError("run_not_found")
+        if item.session_id is None:
+            raise ValueError("work_item_session_required")
+        if run.session_id is None or str(run.session_id) != item.session_id:
+            raise ValueError("run_session_mismatch")
+        binding = await self.repository.get_repository(item.repo_id)
+        if run.workspace_id and binding and run.workspace_id == binding.workspace_id:
+            raise ValueError("original_workspace_forbidden")
+        if run.workspace_id and self.workspaces is not None:
+            record = await self.workspaces.get(run.workspace_id)
+            if record.mode != "managed":
+                raise ValueError("original_workspace_forbidden")
         try:
             return await self.repository.attach_work_item_run(
                 work_item_id, str(run_id), expected_version=expected_version
@@ -154,6 +182,14 @@ class WorkItemService:
         if run is None:
             return await self.set_status(item.work_item_id, "stale", expected_version=item.version)
         status = self.map_run_status(run.status)
+        if run.pending_action is not None:
+            action_type = run.pending_action.action_type
+            if action_type == "changeset_approval":
+                status = "review_ready"
+            elif action_type in {"clarification", "workspace_binding", "project_read", "recovery"}:
+                status = "waiting"
+        elif run.stage in {"draft", "draft_ready"}:
+            status = "draft_ready"
         return await self.set_status(item.work_item_id, status, expected_version=item.version)
 
     async def recover_incomplete(self) -> list[RecoveryObservation]:
@@ -182,6 +218,5 @@ class WorkItemService:
                 ))
                 break
         return observations
-
 
 __all__ = ["RecoveryObservation", "WorkItemService"]

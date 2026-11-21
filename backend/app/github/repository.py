@@ -53,6 +53,11 @@ class GitHubRepositoryStore:
                     session_id TEXT REFERENCES sessions(id) ON DELETE RESTRICT,
                     run_id TEXT,
                     version INTEGER NOT NULL DEFAULT 0,
+                    snapshot_id TEXT,
+                    commit_sha TEXT,
+                    profile_digest TEXT,
+                    binding_state TEXT NOT NULL DEFAULT 'ready',
+                    pending_session_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(repo_id, thread_key)
@@ -78,10 +83,17 @@ class GitHubRepositoryStore:
                     VALUES (1, strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'));
             """)
             columns = {row[1] for row in await (await db.execute("PRAGMA table_info(github_work_items)")).fetchall()}
-            if "run_id" not in columns:
-                await db.execute("ALTER TABLE github_work_items ADD COLUMN run_id TEXT")
-            if "version" not in columns:
-                await db.execute("ALTER TABLE github_work_items ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
+            migrations = {row[0] for row in await (await db.execute("SELECT version FROM github_schema_migrations")).fetchall()}
+            if 2 not in migrations:
+                for name, definition in (
+                    ("run_id", "TEXT"), ("version", "INTEGER NOT NULL DEFAULT 0"),
+                    ("snapshot_id", "TEXT"), ("commit_sha", "TEXT"),
+                    ("profile_digest", "TEXT"), ("binding_state", "TEXT NOT NULL DEFAULT 'ready'"),
+                    ("pending_session_id", "TEXT"),
+                ):
+                    if name not in columns:
+                        await db.execute(f"ALTER TABLE github_work_items ADD COLUMN {name} {definition}")
+                await db.execute("INSERT INTO github_schema_migrations(version, applied_at) VALUES(2, ?)", (_now(),))
             await db.commit()
 
     async def bind_repository(self, record: RepositoryBinding) -> RepositoryBinding:
@@ -141,32 +153,64 @@ class GitHubRepositoryStore:
             )
         return snapshot
 
-    async def create_or_get_work_item(self, repo_id: str, thread_key: str, kind: str, title: str) -> WorkItem:
+    async def create_or_get_work_item(self, repo_id: str, thread_key: str, kind: str, title: str,
+                                      *, snapshot_id: str | None = None) -> WorkItem:
         now = _now()
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE repo_id=? AND thread_key=?", (repo_id, thread_key),
             )).fetchone()
             if row:
                 if row[3] != kind:
                     raise GitHubRepositoryConflict("work_item_kind_conflict")
+                if snapshot_id is not None and row[9] != snapshot_id:
+                    raise GitHubRepositoryConflict("work_item_snapshot_conflict")
                 return _work_item(row)
+            snapshot = None
+            if snapshot_id is not None:
+                snapshot = await (await db.execute(
+                    "SELECT repo_id,commit_sha,profile_digest FROM github_repo_snapshots WHERE snapshot_id=?",
+                    (snapshot_id,))).fetchone()
+                if snapshot is None or snapshot[0] != repo_id:
+                    raise GitHubRepositoryConflict("snapshot_not_found")
             item = WorkItem(work_item_id=str(uuid4()), repo_id=repo_id, thread_key=thread_key,
                             kind=kind, title=title, status="open", session_id=None,
+                            snapshot_id=snapshot_id,
+                            commit_sha=snapshot[1] if snapshot else None,
+                            profile_digest=snapshot[2] if snapshot else None,
                             created_at=_parse_datetime(now), updated_at=_parse_datetime(now))
             await db.execute(
-                "INSERT INTO github_work_items(work_item_id,repo_id,thread_key,kind,title,status,created_at,updated_at) "
-                "VALUES(?,?,?,?,?,'open',?,?)",
-                (item.work_item_id, repo_id, thread_key, kind, title, now, now),
+                "INSERT INTO github_work_items(work_item_id,repo_id,thread_key,kind,title,status,snapshot_id,commit_sha,profile_digest,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,'open',?,?,?,?,?)",
+                (item.work_item_id, repo_id, thread_key, kind, title, snapshot_id,
+                 item.commit_sha, item.profile_digest, now, now),
             )
         return item
+
+    async def get_snapshot(self, snapshot_id: str):
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT snapshot_id,repo_id,commit_sha,tree_sha,profile_schema_version,profile_json,profile_digest,created_at "
+                "FROM github_repo_snapshots WHERE snapshot_id=?", (snapshot_id,))).fetchone()
+        if row is None:
+            return None
+        return RepoSnapshot(snapshot_id=row[0], repo_id=row[1], commit_sha=row[2], tree_sha=row[3],
+                            profile_schema_version=row[4], profile=json.loads(row[5]), profile_digest=row[6],
+                            created_at=_parse_datetime(row[7]))
+
+    async def get_latest_snapshot(self, repo_id: str):
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT snapshot_id FROM github_repo_snapshots WHERE repo_id=? ORDER BY created_at DESC LIMIT 1",
+                (repo_id,))).fetchone()
+        return await self.get_snapshot(row[0]) if row else None
 
     async def get_work_item(self, work_item_id: str) -> WorkItem | None:
         async with self._connect() as db:
             row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
             )).fetchone()
         return _work_item(row) if row else None
@@ -176,7 +220,7 @@ class GitHubRepositoryStore:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
             )).fetchone()
             if row is None:
@@ -203,10 +247,36 @@ class GitHubRepositoryStore:
                 )
             if cursor.rowcount != 1:
                 raise GitHubRepositoryConflict("work_item_version_conflict")
+            await db.execute("UPDATE github_work_items SET binding_state='bound',pending_session_id=NULL WHERE work_item_id=?", (work_item_id,))
             updated = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
             )).fetchone()
+        return _work_item(updated)
+
+    async def prepare_session_binding(self, work_item_id: str, session_id: str, *, expected_version: int) -> WorkItem:
+        now = _now()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at FROM github_work_items WHERE work_item_id=?",
+                (work_item_id,))).fetchone()
+            if row is None:
+                raise KeyError("work_item_not_found")
+            if row[6] is not None and row[6] != session_id and row[12] == "bound":
+                prior = await (await db.execute("SELECT status FROM sessions WHERE id=?", (row[6],))).fetchone()
+                if prior is None or prior[0] != "deleted":
+                    raise GitHubRepositoryConflict("work_item_session_conflict")
+            if row[8] != expected_version and not (row[12] == "session_binding_pending" and row[13] == session_id):
+                raise GitHubRepositoryConflict("work_item_version_conflict")
+            if row[12] == "session_binding_pending" and row[13] == session_id:
+                return _work_item(row)
+            await db.execute(
+                "UPDATE github_work_items SET binding_state='session_binding_pending',pending_session_id=?,version=version+1,updated_at=? WHERE work_item_id=? AND version=?",
+                (session_id, now, work_item_id, expected_version))
+            updated = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at FROM github_work_items WHERE work_item_id=?",
+                (work_item_id,))).fetchone()
         return _work_item(updated)
 
     async def attach_work_item_run(self, work_item_id: str, run_id: str, *, expected_version: int) -> WorkItem:
@@ -214,7 +284,7 @@ class GitHubRepositoryStore:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
             )).fetchone()
             if row is None:
@@ -233,7 +303,7 @@ class GitHubRepositoryStore:
             if cursor.rowcount != 1:
                 raise GitHubRepositoryConflict("work_item_version_conflict")
             updated = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
             )).fetchone()
         return _work_item(updated)
@@ -246,7 +316,7 @@ class GitHubRepositoryStore:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
             )).fetchone()
             if row is None:
@@ -263,14 +333,14 @@ class GitHubRepositoryStore:
             if cursor.rowcount != 1:
                 raise GitHubRepositoryConflict("work_item_version_conflict")
             updated = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
             )).fetchone()
         return _work_item(updated)
 
     async def list_work_items(self, *, statuses: tuple[str, ...] | None = None) -> list[WorkItem]:
         async with self._connect() as db:
-            query = "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at FROM github_work_items"
+            query = "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at FROM github_work_items"
             params: tuple[str, ...] = ()
             if statuses:
                 query += " WHERE status IN (" + ",".join("?" for _ in statuses) + ")"
@@ -306,7 +376,7 @@ class GitHubRepositoryStore:
             if not await (await db.execute("SELECT 1 FROM github_repositories WHERE repo_id=?", (trigger.repo_id,))).fetchone():
                 raise KeyError(f"Repository not found: {trigger.repo_id}")
             item_row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
                 "FROM github_work_items WHERE repo_id=? AND thread_key=?",
                 (trigger.repo_id, trigger.thread_key),
             )).fetchone()
@@ -322,7 +392,7 @@ class GitHubRepositoryStore:
                     (item.work_item_id, item.repo_id, item.thread_key, item.kind, item.title, now, now),
                 )
                 item_row = (item.work_item_id, item.repo_id, item.thread_key, item.kind, item.title,
-                            item.status, None, None, 0, now, now)
+                            item.status, None, None, 0, None, None, None, "ready", None, now, now)
             item = _work_item(item_row)
             await db.execute(
                 "INSERT INTO github_triggers(trigger_id,source,dedupe_key,external_event_id,client_request_id,repo_id,"
@@ -370,7 +440,9 @@ def _kind_for_thread(thread_key):
 def _work_item(row):
     return WorkItem(work_item_id=row[0], repo_id=row[1], thread_key=row[2], kind=row[3], title=row[4],
                     status=row[5], session_id=row[6], run_id=row[7], version=row[8],
-                    created_at=_parse_datetime(row[9]), updated_at=_parse_datetime(row[10]))
+                    snapshot_id=row[9], commit_sha=row[10], profile_digest=row[11],
+                    binding_state=row[12], pending_session_id=row[13],
+                    created_at=_parse_datetime(row[14]), updated_at=_parse_datetime(row[15]))
 
 
 def _json(value):

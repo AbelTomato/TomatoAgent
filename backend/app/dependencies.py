@@ -39,6 +39,8 @@ from app.writing.repository import WritingRepository
 from app.writing.research import WritingResearchQueryPort, WritingResearcher
 from app.writing.service import WritingService
 from app.workspaces.service import WorkspaceService
+from app.github.repository import GitHubRepositoryStore
+from app.github.work_items import WorkItemService
 from app.execution.repository import ExecutionRepository
 from app.execution.worker import ExecutionWorker
 from app.execution.desktop_backend import ExecutionBackend, UnavailableExecutionBackend
@@ -56,6 +58,8 @@ class UnconfiguredLLM:
 
 @dataclass
 class AppDependencies:
+    github_repository_store: GitHubRepositoryStore
+    work_item_service: WorkItemService
     session_repository: SessionRepository
     run_repository: RunRepository
     knowledge_repository: KnowledgeRepository
@@ -119,6 +123,7 @@ def create_knowledge_service(
 def build_app_dependencies(config: Settings) -> AppDependencies:
     trace_buffer = RuntimeTraceBuffer()
     session_repository = SessionRepository(config.database_path)
+    github_repository_store = GitHubRepositoryStore(config.database_path)
     memory_repository = MemoryRepository(config.database_path)
     layered_memory_repository = LayeredMemoryRepository(config.database_path)
     run_repository = RunRepository(config.database_path)
@@ -315,6 +320,9 @@ def build_app_dependencies(config: Settings) -> AppDependencies:
     execution_worker.stage_recovery_factory = task_service.recover_stage
     execution_worker.queue_dispatcher = task_service.dispatch_queue
     return AppDependencies(
+        github_repository_store=github_repository_store,
+        work_item_service=WorkItemService(github_repository_store, session_repository, runs=run_repository,
+                                           workspaces=workspace_service),
         session_repository=session_repository,
         run_repository=run_repository,
         knowledge_repository=knowledge_repository,

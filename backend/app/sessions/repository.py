@@ -292,8 +292,8 @@ class SessionRepository:
             run_id=UUID(row[6]) if row[6] else None, message_kind=row[7],
         ) for row in rows]
 
-    async def create_session(self, metadata: dict | None = None) -> UUID:
-        ident = uuid4()
+    async def create_session(self, metadata: dict | None = None, session_id: UUID | None = None) -> UUID:
+        ident = session_id or uuid4()
         timestamp = now()
         async with aiosqlite.connect(self.path) as db:
             await self._enable_foreign_keys(db)

@@ -115,6 +115,11 @@ class WorkItem(_StrictModel):
     session_id: str | None = Field(default=None, min_length=1, max_length=64)
     run_id: str | None = Field(default=None, min_length=1, max_length=64)
     version: int = Field(default=0, ge=0)
+    snapshot_id: str | None = Field(default=None, min_length=1, max_length=64)
+    commit_sha: str | None = Field(default=None, min_length=40, max_length=64, pattern=r"^[0-9a-f]{40,64}$")
+    profile_digest: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    binding_state: Literal["ready", "session_binding_pending", "bound"] = "ready"
+    pending_session_id: str | None = Field(default=None, min_length=1, max_length=64)
     created_at: datetime
     updated_at: datetime
 

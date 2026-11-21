@@ -5,7 +5,8 @@ from uuid import uuid4
 import aiosqlite
 import pytest
 
-from app.github.models import RepositoryBinding
+from app.github.models import RepositoryBinding, RepoSnapshot
+from datetime import datetime, timezone
 from app.github.repository import GitHubRepositoryConflict, GitHubRepositoryStore
 from app.github.work_items import WorkItemService
 from app.runs.models import RunRepositoryConflict
@@ -52,6 +53,21 @@ async def test_open_reuses_identity_and_conflicting_kind_is_rejected(services):
 
 
 @pytest.mark.asyncio
+async def test_open_pins_immutable_snapshot_provenance_and_rejects_missing(services):
+    service, github, _, _ = services
+    snapshot = RepoSnapshot(snapshot_id="snap-1", repo_id="repo-1", commit_sha="a" * 40,
+                            tree_sha="b" * 40, profile_schema_version=1, profile={"files": []},
+                            profile_digest="c" * 64, created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-pr:provenance", "pull_request", "PR", snapshot_id="snap-1")
+    assert item.snapshot_id == "snap-1"
+    assert item.commit_sha == "a" * 40
+    assert item.profile_digest == "c" * 64
+    with pytest.raises(GitHubRepositoryConflict, match="snapshot_not_found"):
+        await service.open("repo-1", "github-pr:missing", "pull_request", "PR", snapshot_id="missing")
+
+
+@pytest.mark.asyncio
 async def test_ensure_session_is_one_per_work_item_and_repo_scoped(services):
     service, _, _, _ = services
     one = await service.open("repo-1", "github-pr:1", "pull_request", "One")
@@ -78,6 +94,18 @@ async def test_ensure_session_replaces_deleted_runtime_session(services):
 
 
 @pytest.mark.asyncio
+async def test_pending_session_binding_reconciles_after_service_restart(services):
+    service, github, sessions, _ = services
+    item = await service.open("repo-1", "github-issue:pending", "issue", "Pending")
+    pending_id = str(uuid4())
+    await github.prepare_session_binding(item.work_item_id, pending_id, expected_version=item.version)
+    restarted = WorkItemService(github, sessions, runs=services[3])
+    session = await restarted.ensure_session(item.work_item_id)
+    assert str(session.id) == pending_id
+    assert (await github.get_work_item(item.work_item_id)).binding_state == "bound"
+
+
+@pytest.mark.asyncio
 async def test_attach_run_is_versioned_and_validates_authoritative_run(services):
     service, _, _, runs = services
     item = await service.open("repo-1", "github-issue:9", "issue", "Issue")
@@ -96,6 +124,19 @@ async def test_attach_run_is_versioned_and_validates_authoritative_run(services)
         other_session = await service.ensure_session(other_item.work_item_id)
         other = await runs.create_session_run(other_session.id, "assistant", {"message": "y"}, None, "request-2")
         await service.attach_run(item.work_item_id, str(other.id), expected_version=attached.version)
+
+
+@pytest.mark.asyncio
+async def test_attach_run_requires_authority_and_rejects_original_workspace(services):
+    service, _, _, runs = services
+    item = await service.open("repo-1", "github-issue:authority", "issue", "Issue")
+    session = await service.ensure_session(item.work_item_id)
+    current = await services[1].get_work_item(item.work_item_id)
+    with pytest.raises(RuntimeError, match="authoritative_run_repository_required"):
+        await WorkItemService(services[1], services[2]).attach_run(item.work_item_id, "run", current.version)
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, "workspace-1", "request-authority")
+    with pytest.raises(ValueError, match="original_workspace_forbidden"):
+        await service.attach_run(item.work_item_id, str(run.id), expected_version=current.version)
 
 
 @pytest.mark.asyncio
