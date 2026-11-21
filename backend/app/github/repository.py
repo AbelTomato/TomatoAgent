@@ -51,6 +51,8 @@ class GitHubRepositoryStore:
                     title TEXT NOT NULL,
                     status TEXT NOT NULL,
                     session_id TEXT REFERENCES sessions(id) ON DELETE RESTRICT,
+                    run_id TEXT,
+                    version INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(repo_id, thread_key)
@@ -75,6 +77,11 @@ class GitHubRepositoryStore:
                 INSERT OR IGNORE INTO github_schema_migrations(version, applied_at)
                     VALUES (1, strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'));
             """)
+            columns = {row[1] for row in await (await db.execute("PRAGMA table_info(github_work_items)")).fetchall()}
+            if "run_id" not in columns:
+                await db.execute("ALTER TABLE github_work_items ADD COLUMN run_id TEXT")
+            if "version" not in columns:
+                await db.execute("ALTER TABLE github_work_items ADD COLUMN version INTEGER NOT NULL DEFAULT 0")
             await db.commit()
 
     async def bind_repository(self, record: RepositoryBinding) -> RepositoryBinding:
@@ -139,7 +146,7 @@ class GitHubRepositoryStore:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
                 "FROM github_work_items WHERE repo_id=? AND thread_key=?", (repo_id, thread_key),
             )).fetchone()
             if row:
@@ -155,6 +162,122 @@ class GitHubRepositoryStore:
                 (item.work_item_id, repo_id, thread_key, kind, title, now, now),
             )
         return item
+
+    async def get_work_item(self, work_item_id: str) -> WorkItem | None:
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
+            )).fetchone()
+        return _work_item(row) if row else None
+
+    async def bind_work_item_session(self, work_item_id: str, session_id: str, *, expected_version: int) -> WorkItem:
+        now = _now()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
+            )).fetchone()
+            if row is None:
+                raise KeyError("work_item_not_found")
+            if row[6] is not None:
+                prior = await (await db.execute("SELECT status FROM sessions WHERE id=?", (row[6],))).fetchone()
+                if row[6] != session_id and (prior is None or prior[0] != "deleted"):
+                    raise GitHubRepositoryConflict("work_item_session_conflict")
+                if row[6] == session_id:
+                    return _work_item(row)
+            if row[8] != expected_version:
+                raise GitHubRepositoryConflict("work_item_version_conflict")
+            if row[6] is None:
+                cursor = await db.execute(
+                    "UPDATE github_work_items SET session_id=?,version=version+1,updated_at=? "
+                    "WHERE work_item_id=? AND session_id IS NULL AND version=?",
+                    (session_id, now, work_item_id, expected_version),
+                )
+            else:
+                cursor = await db.execute(
+                    "UPDATE github_work_items SET session_id=?,version=version+1,updated_at=? "
+                    "WHERE work_item_id=? AND session_id=? AND version=?",
+                    (session_id, now, work_item_id, row[6], expected_version),
+                )
+            if cursor.rowcount != 1:
+                raise GitHubRepositoryConflict("work_item_version_conflict")
+            updated = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
+            )).fetchone()
+        return _work_item(updated)
+
+    async def attach_work_item_run(self, work_item_id: str, run_id: str, *, expected_version: int) -> WorkItem:
+        now = _now()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
+            )).fetchone()
+            if row is None:
+                raise KeyError("work_item_not_found")
+            if row[8] != expected_version:
+                raise GitHubRepositoryConflict("work_item_version_conflict")
+            if row[7] is not None:
+                if row[7] != run_id:
+                    raise GitHubRepositoryConflict("work_item_run_conflict")
+                return _work_item(row)
+            cursor = await db.execute(
+                "UPDATE github_work_items SET run_id=?,version=version+1,updated_at=? "
+                "WHERE work_item_id=? AND run_id IS NULL AND version=?",
+                (run_id, now, work_item_id, expected_version),
+            )
+            if cursor.rowcount != 1:
+                raise GitHubRepositoryConflict("work_item_version_conflict")
+            updated = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
+            )).fetchone()
+        return _work_item(updated)
+
+    async def update_work_item_status(self, work_item_id: str, status: str, *, expected_version: int | None = None) -> WorkItem:
+        if status not in {"open", "suggested", "accepted", "in_progress", "running", "waiting",
+                          "review_ready", "draft_ready", "completed", "rejected", "stale", "failed", "closed"}:
+            raise ValueError("invalid_work_item_status")
+        now = _now()
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
+            )).fetchone()
+            if row is None:
+                raise KeyError("work_item_not_found")
+            if expected_version is not None and row[8] != expected_version:
+                raise GitHubRepositoryConflict("work_item_version_conflict")
+            if row[5] == status:
+                return _work_item(row)
+            predicate = "work_item_id=? AND version=?" if expected_version is not None else "work_item_id=?"
+            params = (status, now, work_item_id, expected_version) if expected_version is not None else (status, now, work_item_id)
+            cursor = await db.execute(
+                f"UPDATE github_work_items SET status=?,version=version+1,updated_at=? WHERE {predicate}", params
+            )
+            if cursor.rowcount != 1:
+                raise GitHubRepositoryConflict("work_item_version_conflict")
+            updated = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
+                "FROM github_work_items WHERE work_item_id=?", (work_item_id,)
+            )).fetchone()
+        return _work_item(updated)
+
+    async def list_work_items(self, *, statuses: tuple[str, ...] | None = None) -> list[WorkItem]:
+        async with self._connect() as db:
+            query = "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at FROM github_work_items"
+            params: tuple[str, ...] = ()
+            if statuses:
+                query += " WHERE status IN (" + ",".join("?" for _ in statuses) + ")"
+                params = statuses
+            query += " ORDER BY created_at,work_item_id"
+            rows = await db.execute_fetchall(query, params)
+        return [_work_item(row) for row in rows]
 
     async def enqueue_trigger(self, trigger: Trigger) -> TriggerReceipt:
         async with self._connect() as db:
@@ -183,7 +306,7 @@ class GitHubRepositoryStore:
             if not await (await db.execute("SELECT 1 FROM github_repositories WHERE repo_id=?", (trigger.repo_id,))).fetchone():
                 raise KeyError(f"Repository not found: {trigger.repo_id}")
             item_row = await (await db.execute(
-                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,created_at,updated_at "
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,created_at,updated_at "
                 "FROM github_work_items WHERE repo_id=? AND thread_key=?",
                 (trigger.repo_id, trigger.thread_key),
             )).fetchone()
@@ -199,7 +322,7 @@ class GitHubRepositoryStore:
                     (item.work_item_id, item.repo_id, item.thread_key, item.kind, item.title, now, now),
                 )
                 item_row = (item.work_item_id, item.repo_id, item.thread_key, item.kind, item.title,
-                            item.status, None, now, now)
+                            item.status, None, None, 0, now, now)
             item = _work_item(item_row)
             await db.execute(
                 "INSERT INTO github_triggers(trigger_id,source,dedupe_key,external_event_id,client_request_id,repo_id,"
@@ -246,7 +369,8 @@ def _kind_for_thread(thread_key):
 
 def _work_item(row):
     return WorkItem(work_item_id=row[0], repo_id=row[1], thread_key=row[2], kind=row[3], title=row[4],
-                    status=row[5], session_id=row[6], created_at=_parse_datetime(row[7]), updated_at=_parse_datetime(row[8]))
+                    status=row[5], session_id=row[6], run_id=row[7], version=row[8],
+                    created_at=_parse_datetime(row[9]), updated_at=_parse_datetime(row[10]))
 
 
 def _json(value):

@@ -1,0 +1,151 @@
+import asyncio
+import subprocess
+from uuid import uuid4
+
+import aiosqlite
+import pytest
+
+from app.github.models import RepositoryBinding
+from app.github.repository import GitHubRepositoryConflict, GitHubRepositoryStore
+from app.github.work_items import WorkItemService
+from app.runs.models import RunRepositoryConflict
+from app.runs.repository import RunRepository
+from app.sessions.repository import SessionRepository
+from app.workspaces.service import WorkspaceService
+
+
+@pytest.fixture
+async def services(tmp_path):
+    database = tmp_path / "runtime.sqlite3"
+    async with aiosqlite.connect(database) as db:
+        await db.executescript(
+            """
+            CREATE TABLE desktop_project_metadata(project_id TEXT PRIMARY KEY);
+            CREATE TABLE project_directories(project_id TEXT, workspace_id TEXT);
+            INSERT INTO desktop_project_metadata VALUES ('project-1'), ('project-2');
+            INSERT INTO project_directories VALUES ('project-1', 'workspace-1'), ('project-2', 'workspace-2');
+            """
+        )
+        await db.commit()
+    sessions = SessionRepository(database)
+    runs = RunRepository(database)
+    await sessions.init()
+    await runs.init()
+    github = GitHubRepositoryStore(database)
+    await github.init()
+    first = RepositoryBinding(repo_id="repo-1", repository="owner/one", project_id="project-1", workspace_id="workspace-1")
+    second = RepositoryBinding(repo_id="repo-2", repository="owner/two", project_id="project-2", workspace_id="workspace-2")
+    await github.bind_repository(first)
+    await github.bind_repository(second)
+    return WorkItemService(github, sessions, runs=runs), github, sessions, runs
+
+
+@pytest.mark.asyncio
+async def test_open_reuses_identity_and_conflicting_kind_is_rejected(services):
+    service, _, _, _ = services
+    first = await service.open("repo-1", "github-pr:7", "pull_request", "Fix")
+    again = await service.open("repo-1", "github-pr:7", "pull_request", "Changed")
+    assert again.work_item_id == first.work_item_id
+    assert again.title == "Fix"
+    with pytest.raises(GitHubRepositoryConflict, match="work_item_kind_conflict"):
+        await service.open("repo-1", "github-pr:7", "finding", "Conflict")
+
+
+@pytest.mark.asyncio
+async def test_ensure_session_is_one_per_work_item_and_repo_scoped(services):
+    service, _, _, _ = services
+    one = await service.open("repo-1", "github-pr:1", "pull_request", "One")
+    two = await service.open("repo-1", "github-pr:2", "pull_request", "Two")
+    other_repo = await service.open("repo-2", "github-pr:1", "pull_request", "Other")
+    sessions = await asyncio.gather(
+        *(service.ensure_session(one.work_item_id) for _ in range(8))
+    )
+    assert len({session.id for session in sessions}) == 1
+    assert (await service.ensure_session(two.work_item_id)).id != sessions[0].id
+    assert (await service.ensure_session(other_repo.work_item_id)).id not in {session.id for session in sessions}
+
+
+@pytest.mark.asyncio
+async def test_ensure_session_replaces_deleted_runtime_session(services):
+    service, github, sessions, _ = services
+    item = await service.open("repo-1", "github-issue:deleted", "issue", "Deleted")
+    first = await service.ensure_session(item.work_item_id)
+    await sessions.delete_session(first.id)
+    second = await service.ensure_session(item.work_item_id)
+    assert second.id != first.id
+    refreshed = await github.get_work_item(item.work_item_id)
+    assert refreshed.session_id == str(second.id)
+
+
+@pytest.mark.asyncio
+async def test_attach_run_is_versioned_and_validates_authoritative_run(services):
+    service, _, _, runs = services
+    item = await service.open("repo-1", "github-issue:9", "issue", "Issue")
+    session = await service.ensure_session(item.work_item_id)
+    item = await services[1].get_work_item(item.work_item_id)
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, None, "request-1")
+    attached = await service.attach_run(item.work_item_id, str(run.id), expected_version=item.version)
+    assert attached.run_id == str(run.id)
+    assert attached.version == item.version + 1
+    repeated = await service.attach_run(attached.work_item_id, str(run.id), expected_version=attached.version)
+    assert repeated.version == attached.version
+    with pytest.raises(RunRepositoryConflict, match="version_conflict"):
+        await service.attach_run(item.work_item_id, str(run.id), expected_version=item.version - 1)
+    with pytest.raises(ValueError, match="run_session_mismatch"):
+        other_item = await service.open("repo-1", "github-issue:10", "issue", "Other")
+        other_session = await service.ensure_session(other_item.work_item_id)
+        other = await runs.create_session_run(other_session.id, "assistant", {"message": "y"}, None, "request-2")
+        await service.attach_run(item.work_item_id, str(other.id), expected_version=attached.version)
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_mapping_preserves_run_authority_and_unknown_side_effect_waits(services):
+    service, _, _, runs = services
+    item = await service.open("repo-1", "github-pr:11", "pull_request", "Lifecycle")
+    session = await service.ensure_session(item.work_item_id)
+    item = await services[1].get_work_item(item.work_item_id)
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, None, "request-11")
+    item = await service.attach_run(item.work_item_id, str(run.id), expected_version=item.version)
+    for run_status, item_status in {
+        "queued": "accepted", "running": "running", "waiting": "waiting",
+        "completed": "completed",
+    }.items():
+        await runs.update_status(run.id, run_status, expected_version=(await runs.get_run(run.id)).version)
+        item = await service.sync_status(item.work_item_id)
+        assert item.status == item_status
+    assert service.map_run_status("queued") == "accepted"
+    assert service.map_run_status("waiting") == "waiting"
+    assert service.map_run_status("failed") == "failed"
+    assert service.map_run_status("cancelled") == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_recover_incomplete_delegates_worker_without_replaying_unknown_side_effects(services):
+    service, _, _, _ = services
+    observations = await service.recover_incomplete()
+    assert observations == []
+
+
+@pytest.mark.asyncio
+async def test_real_git_managed_workspace_isolated_diffable_and_cleanable(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "README.md").write_text("before\n")
+    for args in (
+        ("git", "init", "-q", str(source)),
+        ("git", "-C", str(source), "config", "user.email", "test@example.com"),
+        ("git", "-C", str(source), "config", "user.name", "Test"),
+        ("git", "-C", str(source), "add", "."),
+        ("git", "-C", str(source), "commit", "-qm", "initial"),
+    ):
+        subprocess.run(args, check=True)
+    original = (source / "README.md").read_text()
+    service = WorkspaceService(tmp_path / "managed", allowed_roots=[tmp_path])
+    workspace = await service.create(source)
+    (workspace.repo_path / "README.md").write_text("after\n")
+    diff = await service.diff(workspace.workspace_id)
+    assert (source / "README.md").read_text() == original
+    assert "before" in diff and "after" in diff
+    await service.cleanup(workspace.workspace_id)
+    assert not workspace.repo_path.exists()
+

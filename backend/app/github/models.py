@@ -108,8 +108,13 @@ class WorkItem(_StrictModel):
     thread_key: str = Field(min_length=1, max_length=300)
     kind: Literal["finding", "pull_request", "issue"]
     title: str = Field(min_length=1, max_length=500)
-    status: Literal["open", "in_progress", "waiting", "completed", "closed"]
+    status: Literal[
+        "open", "suggested", "accepted", "in_progress", "running", "waiting",
+        "review_ready", "draft_ready", "completed", "rejected", "stale", "failed", "closed",
+    ]
     session_id: str | None = Field(default=None, min_length=1, max_length=64)
+    run_id: str | None = Field(default=None, min_length=1, max_length=64)
+    version: int = Field(default=0, ge=0)
     created_at: datetime
     updated_at: datetime
 
