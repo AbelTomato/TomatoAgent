@@ -159,6 +159,13 @@ class GitHubRepositoryStore:
     async def enqueue_trigger(self, trigger: Trigger) -> TriggerReceipt:
         async with self._connect() as db:
             await db.execute("BEGIN IMMEDIATE")
+            same_id = await (await db.execute(
+                "SELECT source,dedupe_key,repo_id,thread_key,event_type,payload_json FROM github_triggers WHERE trigger_id=?",
+                (trigger.trigger_id,),
+            )).fetchone()
+            if same_id and same_id != (trigger.source, trigger.dedupe_key, trigger.repo_id, trigger.thread_key,
+                                       trigger.event_type, _json(trigger.payload)):
+                raise GitHubRepositoryConflict("trigger_id_conflict")
             prior = await (await db.execute(
                 "SELECT trigger_id,work_item_id,status,received_at FROM github_triggers WHERE source=? AND dedupe_key=?",
                 (trigger.source, trigger.dedupe_key),
@@ -166,14 +173,7 @@ class GitHubRepositoryStore:
             if prior:
                 return TriggerReceipt(trigger_id=prior[0], work_item_id=prior[1], status=prior[2],
                                       created_at=_parse_datetime(prior[3]))
-            same_id = await (await db.execute(
-                "SELECT source,dedupe_key,repo_id,thread_key,event_type,payload_json FROM github_triggers WHERE trigger_id=?",
-                (trigger.trigger_id,),
-            )).fetchone()
             if same_id:
-                if same_id != (trigger.source, trigger.dedupe_key, trigger.repo_id, trigger.thread_key,
-                               trigger.event_type, _json(trigger.payload)):
-                    raise GitHubRepositoryConflict("trigger_id_conflict")
                 row = await (await db.execute(
                     "SELECT trigger_id,work_item_id,status,received_at FROM github_triggers WHERE trigger_id=?",
                     (trigger.trigger_id,),
@@ -259,7 +259,6 @@ def _now():
 
 def _datetime(value):
     return value.astimezone(timezone.utc).isoformat()
-
 
 def _parse_datetime(value):
     return datetime.fromisoformat(value)

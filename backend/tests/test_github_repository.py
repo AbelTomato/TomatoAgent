@@ -82,10 +82,10 @@ async def test_snapshots_are_immutable_and_work_item_create_or_get_is_transactio
 async def test_trigger_delivery_is_deduplicated_across_concurrent_calls_and_reopen(store, tmp_path):
     repo = binding()
     await store.bind_repository(repo)
-    item = await store.create_or_get_work_item(repo.repo_id, "github-pr:17", "pull_request", "PR")
     receipts = await asyncio.gather(*(store.enqueue_trigger(trigger(repo.repo_id)) for _ in range(8)))
     assert len({receipt.trigger_id for receipt in receipts}) == 1
     assert len({receipt.work_item_id for receipt in receipts}) == 1
+    item = await store.create_or_get_work_item(repo.repo_id, "github-pr:17", "pull_request", "Changed")
     assert receipts[0].work_item_id == item.work_item_id
 
     reopened = GitHubRepositoryStore(tmp_path / "github.sqlite3")

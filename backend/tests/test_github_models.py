@@ -91,3 +91,28 @@ def test_trigger_and_receipt_keep_source_identity_separate_from_github_identity(
     with pytest.raises(ValidationError):
         Trigger(**(trigger.model_dump() | {"payload": {"blob": "x" * (64 * 1024 + 1)}}))
 
+
+def test_all_persisted_timestamps_reject_naive_datetimes():
+    now = datetime.now(timezone.utc)
+    base = {
+        "snapshot_id": str(uuid4()), "repo_id": str(uuid4()), "commit_sha": "a" * 40,
+        "tree_sha": "b" * 40, "profile_schema_version": 1, "profile": {},
+        "profile_digest": "c" * 64, "created_at": now,
+    }
+    with pytest.raises(ValidationError):
+        RepoSnapshot(**(base | {"created_at": now.replace(tzinfo=None)}))
+    work = {
+        "work_item_id": str(uuid4()), "repo_id": str(uuid4()), "thread_key": "github-pr:1",
+        "kind": "pull_request", "title": "PR", "status": "open",
+        "session_id": None, "created_at": now, "updated_at": now,
+    }
+    with pytest.raises(ValidationError):
+        WorkItem(**(work | {"updated_at": now.replace(tzinfo=None)}))
+    trigger = Trigger(
+        trigger_id=str(uuid4()), source="github", external_event_id="delivery-time",
+        repo_id=str(uuid4()), thread_key="github-pr:1", event_type="review",
+        occurred_at=now, received_at=now, payload={}, schema_version=1,
+    )
+    with pytest.raises(ValidationError):
+        Trigger(**(trigger.model_dump() | {"occurred_at": now.replace(tzinfo=None)}))
+

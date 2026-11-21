@@ -1,7 +1,7 @@
 import json
 import math
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -43,6 +43,15 @@ def _validate_json(value: Any, *, max_bytes: int, field: str) -> Any:
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def utc_datetime(cls, value):
+        if isinstance(value, datetime):
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError("timestamps must be timezone-aware")
+            return value.astimezone(timezone.utc)
+        return value
 
 
 class RepositoryBinding(_StrictModel):
