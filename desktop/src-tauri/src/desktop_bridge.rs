@@ -2033,61 +2033,81 @@ fn inspect_repository(
     }
     let dirty =
         !fixed_git_output(root, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty();
-    let history_output = fixed_git_output(root, &["rev-list", "--max-count=256", "HEAD"])?;
+    let history_output = fixed_git_output(root, &["rev-list", "--max-count=256", &commit])?;
     let history = String::from_utf8(history_output)
         .map_err(|_| "repository_not_git")?
         .lines()
         .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let listing = fixed_git_output(root, &["ls-tree", "-r", "-z", "HEAD", "--"])?;
+    let listing = fixed_git_output(root, &["ls-tree", "-r", "-z", &commit, "--"])?;
     let mut files = Vec::new();
     let mut documents = serde_json::Map::new();
     let mut document_bytes = 0usize;
+    let mut documents_truncated = false;
     let mut omitted_large_files = false;
+    let mut omitted_entries = false;
+    let mut truncated = false;
     for record in listing.split(|byte| *byte == 0) {
-        if record.is_empty() || files.len() >= MAX_REPO_FILES {
+        if record.is_empty() {
+            break;
+        }
+        if files.len() >= MAX_REPO_FILES {
+            truncated = true;
             break;
         }
         let Ok(record) = std::str::from_utf8(record) else {
+            omitted_entries = true;
             continue;
         };
         let Some((metadata, path)) = record.split_once('\t') else {
+            omitted_entries = true;
             continue;
         };
         let mut metadata_parts = metadata.split_whitespace();
         let Some(mode) = metadata_parts.next() else {
+            omitted_entries = true;
             continue;
         };
         let Some(object_type) = metadata_parts.next() else {
+            omitted_entries = true;
             continue;
         };
         let Some(blob_sha) = metadata_parts.next() else {
+            omitted_entries = true;
             continue;
         };
         if object_type != "blob"
             || blob_sha.len() != 40
             || !blob_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
+            omitted_entries = true;
             continue;
         }
         if mode == "120000" {
+            omitted_entries = true;
             continue;
         }
         let path_payload = serde_json::json!({"relative_path": path});
         let relative = match relative_path(&path_payload) {
             Ok(value) => value,
-            Err(_) => continue,
+            Err(_) => {
+                omitted_entries = true;
+                continue;
+            }
         };
         let blob_size = fixed_git_output(root, &["cat-file", "-s", blob_sha])?;
         let Ok(blob_size) = String::from_utf8(blob_size) else {
+            omitted_entries = true;
             continue;
         };
         let Ok(blob_size) = blob_size.trim().parse::<usize>() else {
+            omitted_entries = true;
             continue;
         };
         if blob_size > MAX_READ_BYTES {
             omitted_large_files = true;
+            omitted_entries = true;
             continue;
         }
         let bytes = fixed_git_output(root, &["cat-file", "blob", blob_sha])?;
@@ -2124,6 +2144,8 @@ fn inspect_repository(
                         Value::String(content),
                     );
                 }
+            } else {
+                documents_truncated = true;
             }
         }
         files.push(serde_json::json!({
@@ -2136,13 +2158,29 @@ fn inspect_repository(
     if root_identity(root)? != *identity {
         return Err("project_identity_changed");
     }
-    let truncated = files.len() >= MAX_REPO_FILES;
+    let final_commit = fixed_git_output(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let final_tree = fixed_git_output(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let final_commit = String::from_utf8(final_commit)
+        .map_err(|_| "repository_changed_during_inspection")?
+        .trim()
+        .to_owned();
+    let final_tree = String::from_utf8(final_tree)
+        .map_err(|_| "repository_changed_during_inspection")?
+        .trim()
+        .to_owned();
+    if final_commit != commit || final_tree != tree {
+        return Err("repository_changed_during_inspection");
+    }
+    if root_identity(root)? != *identity {
+        return Err("project_identity_changed");
+    }
     Ok(serde_json::json!({
         "workspace_id": workspace_id,
         "commit_sha": commit,
         "tree_sha": tree,
         "dirty": dirty,
         "omitted_large_files": omitted_large_files,
+        "coverage_complete": !omitted_entries && !truncated && !documents_truncated,
         "history_shas": history,
         "files": files,
         "documents": Value::Object(documents),
@@ -2448,6 +2486,42 @@ mod tests {
         ]);
         let _ = std::fs::remove_dir_all(temporary);
         let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn inspect_repository_keeps_exact_file_limit_complete() {
+        let temporary =
+            std::env::temp_dir().join(format!("workspace-git-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-C", temporary.to_str().unwrap()])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "user.name", "Test"]);
+        for index in 0..100 {
+            std::fs::write(temporary.join(format!("file-{index:03}.txt")), "x").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "limit"]);
+        let mut broker = WorkspaceBroker::default();
+        let grant = broker
+            .authorize_run("session-1", "run-1", "project-1", &temporary)
+            .unwrap();
+        let mut request = request();
+        request.operation = "inspect_repository".into();
+        request.grant = grant;
+        request.payload = serde_json::json!({"workspace_id": "workspace-1"});
+        let result = broker.execute(&request, super::now_ms()).unwrap();
+        assert_eq!(result["files"].as_array().unwrap().len(), 100);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["coverage_complete"], true);
+        let _ = std::fs::remove_dir_all(temporary);
     }
 
     #[test]

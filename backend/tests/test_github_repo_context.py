@@ -137,6 +137,30 @@ async def test_refresh_is_idempotent_and_reports_commit_delta():
 
 
 @pytest.mark.asyncio
+async def test_refresh_reports_mode_only_change():
+    store = FakeStore(binding())
+    bridge = FakeBridge(inspection())
+    service = RepoContextService(RepoContextProvider(bridge, store, grant="g", session_id="s", run_id="r"), store)
+    await service.refresh("repo-1")
+    bridge.result = inspection(commit_sha="c" * 40, tree_sha="d" * 40,
+                               files=[{"path": "README.md", "size": 7, "mode": 33261, "sha256": "1" * 64},
+                                      {"path": "src/main.py", "size": 8, "mode": 33188, "sha256": "2" * 64}],
+                               changed_paths=[], removed_paths=[])
+    refreshed = await service.refresh("repo-1")
+    assert refreshed.profile["changed_paths"] == ["README.md"]
+
+
+@pytest.mark.asyncio
+async def test_incomplete_coverage_is_explicit_full_rebuild():
+    store = FakeStore(binding())
+    bridge = FakeBridge(inspection(coverage_complete=False))
+    service = RepoContextService(RepoContextProvider(bridge, store, grant="g", session_id="s", run_id="r"), store)
+    refreshed = await service.refresh("repo-1")
+    assert refreshed.profile["coverage_complete"] is False
+    assert refreshed.profile["full_rebuild"] is True
+
+
+@pytest.mark.asyncio
 async def test_force_reset_and_schema_mismatch_request_full_rebuild():
     store = FakeStore(binding())
     bridge = FakeBridge(inspection())

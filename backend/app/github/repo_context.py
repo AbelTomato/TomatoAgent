@@ -50,6 +50,7 @@ class RepoSnapshotInput:
     removed_paths: tuple[str, ...] = ()
     is_ancestor: bool | None = None
     history_shas: tuple[str, ...] = ()
+    coverage_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -136,8 +137,11 @@ class RepoContextProvider:
             raise RepoContextError("repository_dirty")
         if result.get("workspace_id") != binding.workspace_id:
             raise RepoContextError("workspace_scope_mismatch")
+        coverage_complete = result.get("coverage_complete", True)
+        if type(coverage_complete) is not bool:
+            raise RepoContextError("invalid_coverage_status")
         if result.get("truncated") is True or result.get("omitted_large_files") is True:
-            raise RepoContextError("profile_incomplete")
+            coverage_complete = False
         commit_sha = _sha(result.get("commit_sha"), field="commit_sha")
         tree_sha = _sha(result.get("tree_sha"), field="tree_sha")
         raw_files = result.get("files", [])
@@ -189,6 +193,7 @@ class RepoContextProvider:
             "file_count": len(files),
             "total_bytes": total_bytes,
             "documents": dict(sorted(documents.items())),
+            "coverage_complete": coverage_complete,
         }
         history = result.get("history_shas", [])
         if isinstance(history, list):
@@ -201,7 +206,8 @@ class RepoContextProvider:
                                  profile_schema_version=PROFILE_SCHEMA_VERSION, profile=profile,
                                  profile_digest=_digest(profile), changed_paths=changed,
                                  removed_paths=removed, is_ancestor=result.get("is_ancestor"),
-                                 history_shas=tuple(profile.get("history_shas", [])))
+                                 history_shas=tuple(profile.get("history_shas", [])),
+                                 coverage_complete=coverage_complete)
 
     @staticmethod
     def _paths(value: Any) -> list[str]:
@@ -273,7 +279,11 @@ class RepoContextService:
         self.last_attempt = {"status": "running", "repo_id": repo_id}
         try:
             current = await self.provider.inspect(repo_id, expected_project_id=(await self._binding_project(repo_id)))
-            unchanged = previous is not None and previous.commit_sha == current.commit_sha and previous.tree_sha == current.tree_sha and previous.profile_schema_version == PROFILE_SCHEMA_VERSION
+            unchanged = (previous is not None and previous.commit_sha == current.commit_sha
+                         and previous.tree_sha == current.tree_sha
+                         and previous.profile_schema_version == PROFILE_SCHEMA_VERSION
+                         and current.coverage_complete
+                         and previous.profile.get("coverage_complete", True))
             if unchanged:
                 self.last_attempt = {"status": "complete", "repo_id": repo_id, "unchanged": True}
                 return previous
@@ -282,12 +292,24 @@ class RepoContextService:
                 current.is_ancestor is False or (history and previous.commit_sha not in history) or
                 (current.is_ancestor is None and not history)
             )
-            full_rebuild = previous is not None and (previous.profile_schema_version != PROFILE_SCHEMA_VERSION or history_lost)
+            full_rebuild = (not current.coverage_complete) or (
+                previous is not None and (
+                    previous.profile_schema_version != PROFILE_SCHEMA_VERSION
+                    or history_lost
+                    or not previous.profile.get("coverage_complete", True)
+                )
+            )
             changed_paths = list(current.changed_paths)
             removed_paths = list(current.removed_paths)
             if previous is not None and not changed_paths and not removed_paths:
-                old_files = {item.get("path"): item.get("sha256") for item in previous.profile.get("files", [])}
-                new_files = {item.get("path"): item.get("sha256") for item in current.profile.get("files", [])}
+                old_files = {
+                    item.get("path"): (item.get("sha256"), item.get("size"), item.get("mode"))
+                    for item in previous.profile.get("files", [])
+                }
+                new_files = {
+                    item.get("path"): (item.get("sha256"), item.get("size"), item.get("mode"))
+                    for item in current.profile.get("files", [])
+                }
                 changed_paths = sorted(path for path in new_files.keys() & old_files.keys() if new_files[path] != old_files[path])
                 changed_paths += sorted(new_files.keys() - old_files.keys())
                 removed_paths = sorted(old_files.keys() - new_files.keys())
