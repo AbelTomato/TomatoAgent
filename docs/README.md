@@ -30,6 +30,7 @@
 ## 计划、日志与发布
 
 - [实施计划](实施计划/)
+- [Agentic 实施计划](superpowers/plans/)
 - [设计规格](superpowers/specs/)
 - [开发日志](development-log/)
 - [发布说明与流程](releases/)
