@@ -92,7 +92,21 @@ class WorkItemService:
             pending_existing = await self.sessions.get_session(session_id) if item.binding_state == "session_binding_pending" else None
             if pending_existing is not None and pending_existing.status == "deleted":
                 session_id = uuid4()
-                item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
+                try:
+                    item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
+                except GitHubRepositoryConflict as exc:
+                    if str(exc) != "work_item_version_conflict":
+                        raise
+                    item = await self.repository.get_work_item(work_item_id)
+                    if item is None:
+                        raise KeyError("work_item_not_found")
+                    if item.session_id:
+                        existing = await self.sessions.get_session(UUID(item.session_id))
+                        if existing is not None and existing.status != "deleted":
+                            return existing
+                    if item.binding_state != "session_binding_pending" or not item.pending_session_id:
+                        raise
+                    session_id = UUID(item.pending_session_id)
             elif item.binding_state != "session_binding_pending":
                 try:
                     item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)

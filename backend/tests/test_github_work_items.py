@@ -157,6 +157,23 @@ async def test_deleted_pending_session_gets_fresh_uuid_after_restart(services):
 
 
 @pytest.mark.asyncio
+async def test_separate_service_instances_race_recovering_deleted_pending_session(services):
+    service, github, sessions, runs = services
+    item = await service.open("repo-1", "github-issue:pending-deleted-race", "issue", "Pending")
+    old_id = UUID(str(uuid4()))
+    await github.prepare_session_binding(item.work_item_id, str(old_id), expected_version=item.version)
+    await sessions.create_session({}, session_id=old_id)
+    await sessions.delete_session(old_id)
+    other = WorkItemService(github, sessions, runs=runs, workspaces=service.workspaces)
+    first, second = await asyncio.gather(
+        service.ensure_session(item.work_item_id), other.ensure_session(item.work_item_id)
+    )
+    assert first.id == second.id
+    assert first.id != old_id
+    assert first.status != "deleted"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_store_initialization_is_migration_safe(tmp_path):
     path = tmp_path / "concurrent.sqlite3"
     async with aiosqlite.connect(path) as db:
