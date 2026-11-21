@@ -106,6 +106,7 @@ async def test_provider_extracts_bounded_profile_and_uses_typed_bridge():
     paths = [item["path"] for item in result.profile["files"]]
     assert paths == ["README.md", "src/main.py"]
     assert ".env" not in paths and "dist/bundle.js" not in paths
+    assert result.profile["coverage_complete"] is False
     assert bridge.calls == [("inspect_repository", {"workspace_id": "workspace-1"}, {
         "grant": "g", "session_id": "s", "run_id": "r", "project_id": "project-1",
     })]
@@ -134,6 +135,29 @@ async def test_refresh_is_idempotent_and_reports_commit_delta():
     assert unchanged.snapshot_id == second.snapshot_id
     assert unchanged.profile_digest == second.profile_digest
     assert len(store.snapshots) == 2
+
+
+@pytest.mark.asyncio
+async def test_incomplete_same_identity_refresh_is_idempotent_with_immutable_store():
+    class ImmutableStore(FakeStore):
+        async def upsert_snapshot(self, snapshot):
+            for existing in self.snapshots:
+                if (existing.repo_id, existing.commit_sha, existing.tree_sha,
+                        existing.profile_schema_version) == (snapshot.repo_id, snapshot.commit_sha,
+                        snapshot.tree_sha, snapshot.profile_schema_version):
+                    if existing.profile != snapshot.profile:
+                        raise RuntimeError("snapshot_identity_conflict")
+                    return existing
+            self.snapshots.append(snapshot)
+            return snapshot
+
+    store = ImmutableStore(binding())
+    bridge = FakeBridge(inspection(coverage_complete=False))
+    service = RepoContextService(RepoContextProvider(bridge, store, grant="g", session_id="s", run_id="r"), store)
+    first = await service.refresh("repo-1")
+    second = await service.refresh("repo-1")
+    assert second.snapshot_id == first.snapshot_id
+    assert len(store.snapshots) == 1
 
 
 @pytest.mark.asyncio

@@ -140,31 +140,35 @@ class RepoContextProvider:
         coverage_complete = result.get("coverage_complete", True)
         if type(coverage_complete) is not bool:
             raise RepoContextError("invalid_coverage_status")
-        if result.get("truncated") is True or result.get("omitted_large_files") is True:
-            coverage_complete = False
         commit_sha = _sha(result.get("commit_sha"), field="commit_sha")
         tree_sha = _sha(result.get("tree_sha"), field="tree_sha")
         raw_files = result.get("files", [])
         if not isinstance(raw_files, list):
             raise RepoContextError("invalid_repository_files")
         files: list[dict[str, Any]] = []
+        omitted_files = False
         total_bytes = 0
         seen: set[str] = set()
         for raw in raw_files:
             if not isinstance(raw, dict):
+                omitted_files = True
                 continue
             path = _safe_path(raw.get("path"))
             if path is None or raw.get("symlink") is True or raw.get("ignored") is True or path in seen:
+                omitted_files = True
                 continue
             size = raw.get("size", 0)
             if type(size) is not int or size < 0 or size > self.max_file_bytes:
+                omitted_files = True
                 continue
             if len(files) >= self.max_files or total_bytes + size > self.max_profile_bytes:
+                omitted_files = True
                 break
             sha256 = raw.get("sha256")
             if not isinstance(sha256, str) or len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
                 content = raw.get("content")
                 if not isinstance(content, str) or len(content.encode()) != size:
+                    omitted_files = True
                     continue
                 sha256 = hashlib.sha256(content.encode()).hexdigest()
             mode = raw.get("mode")
@@ -177,6 +181,9 @@ class RepoContextProvider:
             seen.add(path)
             total_bytes += size
         files.sort(key=lambda item: item["path"])
+        if result.get("truncated") is True or result.get("omitted_large_files") is True:
+            omitted_files = True
+        coverage_complete = coverage_complete and not omitted_files
         documents: dict[str, str] = {}
         raw_documents = result.get("documents", {})
         if isinstance(raw_documents, dict):
@@ -281,9 +288,7 @@ class RepoContextService:
             current = await self.provider.inspect(repo_id, expected_project_id=(await self._binding_project(repo_id)))
             unchanged = (previous is not None and previous.commit_sha == current.commit_sha
                          and previous.tree_sha == current.tree_sha
-                         and previous.profile_schema_version == PROFILE_SCHEMA_VERSION
-                         and current.coverage_complete
-                         and previous.profile.get("coverage_complete", True))
+                         and previous.profile_schema_version == PROFILE_SCHEMA_VERSION)
             if unchanged:
                 self.last_attempt = {"status": "complete", "repo_id": repo_id, "unchanged": True}
                 return previous
