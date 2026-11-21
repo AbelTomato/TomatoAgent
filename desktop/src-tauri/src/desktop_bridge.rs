@@ -2065,7 +2065,10 @@ fn inspect_repository(
         let Some(blob_sha) = metadata_parts.next() else {
             continue;
         };
-        if object_type != "blob" || blob_sha.len() != 40 {
+        if object_type != "blob"
+            || blob_sha.len() != 40
+            || !blob_sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
             continue;
         }
         if mode == "120000" {
@@ -2194,11 +2197,12 @@ fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(size) => {
+                let before = output.len();
                 if output.len() < limit {
                     let keep = size.min(limit - output.len());
                     output.extend_from_slice(&buffer[..keep]);
                 }
-                if output.len() >= limit && size > limit.saturating_sub(output.len()) {
+                if before.saturating_add(size) > limit {
                     overflow = true;
                 }
             }
@@ -2354,6 +2358,8 @@ mod tests {
         let (output, overflow) = super::read_capped(Cursor::new(vec![b'x'; 17]), 8);
         assert_eq!(output.len(), 8);
         assert!(overflow);
+        let (_, exact_overflow) = super::read_capped(Cursor::new(vec![b'x'; 8]), 8);
+        assert!(!exact_overflow);
     }
 
     #[test]
