@@ -152,12 +152,12 @@
 - `RepoContextService.refresh(repo_id) -> RepoSnapshot` is idempotent for an unchanged HEAD and returns changed/removed paths plus snapshot version.
 - Git access is a typed read-only operation (for example `inspect_repository`, `list_changed_paths`, `read_repository_file`); no arbitrary `argv`, shell string or model-selected absolute path crosses the bridge.
 
-- [ ] **Step 1: Create temporary Git repository fixtures** containing tracked files, ignored build output, a secret-like file, symlink escape, two commits and a force-reset case.
-- [ ] **Step 2: Test scope enforcement**: only an existing registered `project_id/workspace_id` is accepted; a missing project, changed directory identity, symlink escape and path outside approved roots fail closed.
-- [ ] **Step 3: Test snapshot semantics**: unchanged HEAD yields the same content digest; a commit reports changed/deleted paths; force-reset or schema-version mismatch marks the old snapshot stale and requests a full rebuild.
-- [ ] **Step 4: Implement bounded profile extraction** for tree/file metadata and allowlisted instruction/README/dependency files; exclude `.git`, ignored/build/cache directories, credentials and files over configured limits.
-- [ ] **Step 5: Persist the snapshot only after validation** and verify every derived record names the same commit/tree identity; an interrupted refresh leaves the previous snapshot readable and marks the new attempt incomplete.
-- [ ] **Step 6: Run** `../backend/.venv/bin/python -m pytest tests/test_github_repo_context.py tests/test_projects_api.py tests/test_workspace_service.py tests/test_original_workspaces.py -q` plus focused Rust bridge tests.
+- [x] **Step 1: Create temporary Git repository fixtures** containing tracked files, ignored build output, a secret-like file, symlink escape, two commits and a force-reset case.
+- [x] **Step 2: Test scope enforcement**: only an existing registered `project_id/workspace_id` is accepted; a missing project, changed directory identity, symlink escape and path outside approved roots fail closed.
+- [x] **Step 3: Test snapshot semantics**: unchanged HEAD yields the same content digest; a commit reports changed/deleted paths; force-reset or schema-version mismatch marks the old snapshot stale and requests a full rebuild.
+- [x] **Step 4: Implement bounded profile extraction** for tree/file metadata and allowlisted instruction/README/dependency files; exclude `.git`, ignored/build/cache directories, credentials and files over configured limits.
+- [x] **Step 5: Persist the snapshot only after validation** and verify every derived record names the same commit/tree identity; an interrupted refresh leaves the previous snapshot readable and marks the new attempt incomplete.
+- [x] **Step 6: Run** `.venv/bin/python -m pytest tests/test_github_repo_context.py tests/test_projects_api.py tests/test_workspace_service.py tests/test_original_workspaces.py -q` plus focused Rust bridge tests.
 
 ### Task 3：定义隔离 Worker 工作区和任务 Session 绑定
 
