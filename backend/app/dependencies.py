@@ -41,6 +41,7 @@ from app.writing.service import WritingService
 from app.workspaces.service import WorkspaceService
 from app.github.repository import GitHubRepositoryStore
 from app.github.work_items import WorkItemService
+from app.github.git_workspace import GitWorkspaceSnapshotProvider
 from app.execution.repository import ExecutionRepository
 from app.execution.worker import ExecutionWorker
 from app.execution.desktop_backend import ExecutionBackend, UnavailableExecutionBackend
@@ -322,7 +323,8 @@ def build_app_dependencies(config: Settings) -> AppDependencies:
     return AppDependencies(
         github_repository_store=github_repository_store,
         work_item_service=WorkItemService(github_repository_store, session_repository, runs=run_repository,
-                                           workspaces=workspace_service),
+                                           workspaces=workspace_service,
+                                           git_workspace_provider=GitWorkspaceSnapshotProvider(github_repository_store, workspace_service)),
         session_repository=session_repository,
         run_repository=run_repository,
         knowledge_repository=knowledge_repository,

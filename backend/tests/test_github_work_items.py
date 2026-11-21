@@ -1,5 +1,12 @@
 import asyncio
+import json
+import os
+import shlex
+import shutil
 import subprocess
+import sys
+import time
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import aiosqlite
@@ -9,10 +16,101 @@ from app.github.models import RepositoryBinding, RepoSnapshot
 from datetime import datetime, timezone
 from app.github.repository import GitHubRepositoryConflict, GitHubRepositoryStore
 from app.github.work_items import WorkItemService
+from app.github.git_workspace import GitWorkspaceSnapshotProvider, GitWorkspaceError
 from app.runs.models import RunRepositoryConflict
 from app.runs.repository import RunRepository
 from app.sessions.repository import SessionRepository
 from app.workspaces.service import WorkspaceService
+
+
+@pytest.mark.asyncio
+async def test_git_runner_cancellation_terminates_child_process(tmp_path):
+    if os.name == "nt":
+        pytest.skip("process existence checks are platform-specific")
+    pid_file = tmp_path / "child.pid"
+    code = "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)"
+    task = asyncio.create_task(GitWorkspaceSnapshotProvider._run(
+        (sys.executable, "-c", code, str(pid_file)), timeout=60
+    ))
+    deadline = time.monotonic() + 3
+    while not pid_file.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert pid_file.exists()
+    child_pid = int(pid_file.read_text())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+@pytest.mark.asyncio
+async def test_git_runner_disables_hooks_lazy_fetch_and_external_helpers(monkeypatch):
+    captured = {}
+    captured_argv = []
+
+    class EmptyStream:
+        async def read(self, _size):
+            return b""
+
+    class CompletedProcess:
+        returncode = 0
+        stdout = EmptyStream()
+        stderr = EmptyStream()
+        stdin = None
+
+        async def wait(self):
+            return 0
+
+    async def fake_create_subprocess_exec(*argv, **kwargs):
+        captured_argv.append(argv)
+        captured.update(kwargs["env"])
+        return CompletedProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr("app.github.git_workspace.shutil.which", lambda _name: "/opt/git/bin/git")
+    await GitWorkspaceSnapshotProvider._run(("git", "--version"), timeout=1)
+    assert captured_argv[0][0] == "/opt/git/bin/git"
+    assert "/opt/git/bin" in captured["PATH"].split(os.pathsep)
+    assert captured["GIT_NO_LAZY_FETCH"] == "1"
+    assert captured["GIT_CONFIG_KEY_0"] == "uploadpack.packObjectsHook"
+    assert captured["GIT_CONFIG_KEY_1"] == "uploadpack.advertiseRefsHook"
+    assert captured["GIT_CONFIG_KEY_5"] == "credential.helper"
+    assert captured["GIT_CONFIG_KEY_6"] == "protocol.ext.allow"
+    assert captured["GIT_CONFIG_VALUE_6"] == "never"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "error"), [
+    (b"git version 2.31.0\n", None),
+    (b"git version 2.53.0.windows.1\n", None),
+    (b"git version 2.30.9\n", "git_version_unsupported"),
+    (b"unknown\n", "git_version_unrecognized"),
+])
+async def test_git_runner_requires_supported_git_version(monkeypatch, version, error):
+    provider = GitWorkspaceSnapshotProvider(None, None)
+
+    async def fake_run(*_args, **_kwargs):
+        return version
+
+    monkeypatch.setattr(provider, "_run", fake_run)
+    if error:
+        with pytest.raises(GitWorkspaceError, match=error):
+            await provider._require_supported_git()
+    else:
+        await provider._require_supported_git()
+
+
+@pytest.mark.asyncio
+async def test_git_directory_scan_bounds_empty_directory_count(tmp_path, monkeypatch):
+    root = tmp_path / "git-dir"
+    root.mkdir()
+    for name in ("one", "two", "three"):
+        (root / name).mkdir()
+    monkeypatch.setattr(GitWorkspaceSnapshotProvider, "MAX_GIT_DIRS", 2)
+    provider = GitWorkspaceSnapshotProvider(None, None)
+    with pytest.raises(GitWorkspaceError, match="too_large"):
+        await provider._check_git_dir(root, "unsafe", "too_large")
 
 
 @pytest.fixture
@@ -106,6 +204,32 @@ async def test_separate_service_instances_concurrently_ensure_one_session(servic
     other = WorkItemService(github, sessions, runs=runs, workspaces=service.workspaces)
     results = await asyncio.gather(service.ensure_session(item.work_item_id), other.ensure_session(item.work_item_id))
     assert results[0].id == results[1].id
+
+
+@pytest.mark.asyncio
+async def test_stale_coordinator_reuses_session_bound_before_its_first_transaction(services):
+    service, github, sessions, runs = services
+    item = await service.open("repo-1", "github-pr:stale-coordinator", "pull_request", "Stale coordinator")
+    stale_item = await github.get_work_item(item.work_item_id)
+    winner = await service.ensure_session(item.work_item_id)
+
+    class StaleFirstRead:
+        def __init__(self, store):
+            self.store = store
+            self.first = True
+
+        async def get_work_item(self, work_item_id):
+            if self.first:
+                self.first = False
+                return stale_item
+            return await self.store.get_work_item(work_item_id)
+
+        def __getattr__(self, name):
+            return getattr(self.store, name)
+
+    stale_service = WorkItemService(StaleFirstRead(github), sessions, runs=runs, workspaces=service.workspaces)
+    result = await stale_service.ensure_session(item.work_item_id)
+    assert result.id == winner.id
 
 
 @pytest.mark.asyncio
@@ -238,6 +362,321 @@ async def test_attach_run_rejects_managed_workspace_from_other_repository(servic
 
 
 @pytest.mark.asyncio
+async def test_pinned_git_workspace_uses_exact_commit_and_excludes_dirty_and_untracked(services, tmp_path):
+    service, github, _, _ = services
+    original = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(original), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(original), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(original), "config", "user.name", "Test"), check=True)
+    (original / "app.py").write_text("first\n")
+    subprocess.run(("git", "-C", str(original), "add", "app.py"), check=True)
+    subprocess.run(("git", "-C", str(original), "commit", "-qm", "first"), check=True)
+    pinned_commit = subprocess.check_output(("git", "-C", str(original), "rev-parse", "HEAD")).decode().strip()
+    pinned_tree = subprocess.check_output(("git", "-C", str(original), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-first", repo_id="repo-1", commit_sha=pinned_commit,
+        tree_sha=pinned_tree, profile_schema_version=1, profile={"files": []},
+        profile_digest="d" * 64, created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:pinned", "issue", "Pinned", snapshot_id=snapshot.snapshot_id)
+    (original / "app.py").write_text("second commit\n")
+    subprocess.run(("git", "-C", str(original), "add", "app.py"), check=True)
+    subprocess.run(("git", "-C", str(original), "commit", "-qm", "second"), check=True)
+    (original / "app.py").write_text("dirty working tree\n")
+    (original / "untracked-secret.txt").write_text("untracked secret\n")
+    provider = GitWorkspaceSnapshotProvider(github, service.workspaces)
+    workspace = await provider.prepare(item)
+    assert (workspace.repo_path / "app.py").read_text() == "first\n"
+    assert not (workspace.repo_path / "untracked-secret.txt").exists()
+    _, metadata = service.workspaces._metadata(workspace.workspace_id)
+    assert metadata["pinned_commit_sha"] == pinned_commit
+    assert metadata["pinned_tree_sha"] == pinned_tree
+    assert (original / "app.py").read_text() == "dirty working tree\n"
+    assert (original / "untracked-secret.txt").read_text() == "untracked secret\n"
+    session = await service.ensure_session(item.work_item_id)
+    current_item = await github.get_work_item(item.work_item_id)
+    run = await services[3].create_session_run(session.id, "assistant", {"message": "inspect pinned source"},
+        workspace.workspace_id, "request-pinned-success")
+    attached = await service.attach_run(item.work_item_id, str(run.id), expected_version=current_item.version)
+    assert attached.run_id == str(run.id)
+    await service.workspaces.cleanup(workspace.workspace_id)
+    assert (original / "app.py").read_text() == "dirty working tree\n"
+
+
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_rejects_missing_commit_and_changed_binding(services, tmp_path):
+    service, github, _, _ = services
+    original = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(original), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(original), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(original), "config", "user.name", "Test"), check=True)
+    (original / "file.txt").write_text("one\n")
+    subprocess.run(("git", "-C", str(original), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(original), "commit", "-qm", "one"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(original), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(original), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-missing", repo_id="repo-1", commit_sha=commit,
+        tree_sha=tree, profile_schema_version=1, profile={"files": []}, profile_digest="e" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:missing-commit", "issue", "Pinned", snapshot_id=snapshot.snapshot_id)
+    branch = subprocess.check_output(("git", "-C", str(original), "symbolic-ref", "--short", "HEAD")).decode().strip()
+    subprocess.run(("git", "-C", str(original), "update-ref", "-d", f"refs/heads/{branch}"), check=False)
+    subprocess.run(("git", "-C", str(original), "reflog", "expire", "--expire=now", "--all"), check=True)
+    subprocess.run(("git", "-C", str(original), "gc", "--prune=now"), check=True)
+    provider = GitWorkspaceSnapshotProvider(github, service.workspaces)
+    with pytest.raises(GitWorkspaceError):
+        await provider.prepare(item)
+
+
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_rejects_replaced_registered_root(services, tmp_path):
+    service, github, _, _ = services
+    original = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(original), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(original), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(original), "config", "user.name", "Test"), check=True)
+    (original / "file.txt").write_text("pinned\n")
+    subprocess.run(("git", "-C", str(original), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(original), "commit", "-qm", "pinned"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(original), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(original), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-replaced", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="b" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:pin-replaced", "issue", "Issue", snapshot_id=snapshot.snapshot_id)
+    shutil.rmtree(original)
+    original.mkdir()
+    with pytest.raises(GitWorkspaceError, match="registered_repository_changed"):
+        await GitWorkspaceSnapshotProvider(github, service.workspaces).prepare(item)
+
+
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_rejects_windows_device_path(services, tmp_path):
+    service, github, _, _ = services
+    source = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(source), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.name", "Test"), check=True)
+    (source / "CON.txt").write_text("device path\n")
+    subprocess.run(("git", "-C", str(source), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(source), "commit", "-qm", "device"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-device", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="c" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:pin-device", "issue", "Issue", snapshot_id=snapshot.snapshot_id)
+    with pytest.raises(GitWorkspaceError, match="unsafe_git_tree_path"):
+        await GitWorkspaceSnapshotProvider(github, service.workspaces).prepare(item)
+
+
+@pytest.mark.parametrize("paths", [
+    ("invalid?.txt",),
+    ("Case.txt", "case.txt"),
+    ("cafe\u0301.txt", "caf\u00e9.txt"),
+])
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_rejects_windows_invalid_or_colliding_paths(services, tmp_path, paths):
+    service, github, _, _ = services
+    source = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(source), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.name", "Test"), check=True)
+    for name in paths:
+        (source / name).write_text("content\n")
+    subprocess.run(("git", "-C", str(source), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(source), "commit", "-qm", "invalid paths"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-invalid-paths", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="d" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", f"github-issue:invalid-paths:{len(paths)}", "issue", "Issue",
+        snapshot_id=snapshot.snapshot_id)
+    with pytest.raises(GitWorkspaceError, match="unsafe_git_tree_path"):
+        await GitWorkspaceSnapshotProvider(github, service.workspaces).prepare(item)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="test uses a POSIX hook script")
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_does_not_run_source_uploadpack_hooks(services, tmp_path):
+    service, github, _, _ = services
+    source = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(source), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.name", "Test"), check=True)
+    (source / "file.txt").write_text("pinned\n")
+    subprocess.run(("git", "-C", str(source), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(source), "commit", "-qm", "hook test"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD^{tree}")).decode().strip()
+    marker = tmp_path / "hook-ran"
+    hook = tmp_path / "source-hook.sh"
+    hook.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(str(marker))}\n")
+    hook.chmod(0o755)
+    for key in ("uploadpack.advertiseRefsHook", "uploadpack.packObjectsHook"):
+        subprocess.run(("git", "-C", str(source), "config", key, str(hook)), check=True)
+    snapshot = RepoSnapshot(snapshot_id="pin-hook", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="e" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:hook", "issue", "Hook test", snapshot_id=snapshot.snapshot_id)
+    workspace = await GitWorkspaceSnapshotProvider(github, service.workspaces).prepare(item)
+    assert (workspace.repo_path / "file.txt").read_text() == "pinned\n"
+    assert not marker.exists()
+    await service.workspaces.cleanup(workspace.workspace_id)
+
+
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_does_not_lazy_fetch_missing_partial_clone_objects(services, tmp_path):
+    service, github, _, _ = services
+    source = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(source), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.name", "Test"), check=True)
+    (source / "file.txt").write_text("pinned object\n")
+    subprocess.run(("git", "-C", str(source), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(source), "commit", "-qm", "partial clone"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD^{tree}")).decode().strip()
+    blob = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD:file.txt")).decode().strip()
+    remote = tmp_path / "remote.git"
+    subprocess.run(("git", "clone", "--bare", str(source), str(remote)), check=True, capture_output=True)
+    missing_blob = source / ".git" / "objects" / blob[:2] / blob[2:]
+    assert missing_blob.exists()
+    missing_blob.unlink()
+    subprocess.run(("git", "-C", str(source), "config", "extensions.partialClone", "origin"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "remote.origin.promisor", "true"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "remote.origin.url", str(remote)), check=True)
+    snapshot = RepoSnapshot(snapshot_id="pin-partial", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="f" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:partial", "issue", "Partial clone", snapshot_id=snapshot.snapshot_id)
+    with pytest.raises(GitWorkspaceError):
+        await GitWorkspaceSnapshotProvider(github, service.workspaces).prepare(item)
+    assert not missing_blob.exists()
+
+
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_rejects_external_object_alternates(services, tmp_path):
+    service, github, _, _ = services
+    source = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(source), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.name", "Test"), check=True)
+    (source / "file.txt").write_text("one\n")
+    subprocess.run(("git", "-C", str(source), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(source), "commit", "-qm", "one"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-alternates", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="9" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:pin-alternates", "issue", "Issue", snapshot_id=snapshot.snapshot_id)
+    outside = tmp_path / "external-objects"
+    outside.mkdir()
+    (source / ".git" / "objects" / "info" / "alternates").write_text(str(outside / "objects") + "\n")
+    with pytest.raises(GitWorkspaceError, match="repository_external_object_store"):
+        await GitWorkspaceSnapshotProvider(github, service.workspaces).prepare(item)
+
+
+@pytest.mark.asyncio
+async def test_attach_run_rejects_workspace_from_another_pinned_work_item(services, tmp_path):
+    service, github, _, runs = services
+    source = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(source), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.name", "Test"), check=True)
+    (source / "main.py").write_text("pinned\n")
+    subprocess.run(("git", "-C", str(source), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(source), "commit", "-qm", "pinned"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-attach", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="f" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:pin-attach", "issue", "Issue", snapshot_id=snapshot.snapshot_id)
+    other = await service.workspaces.create(source)
+    session = await service.ensure_session(item.work_item_id)
+    latest = await github.get_work_item(item.work_item_id)
+    run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, other.workspace_id, "request-other-pin")
+    with pytest.raises(ValueError, match="workspace_snapshot_mismatch"):
+        await service.attach_run(item.work_item_id, str(run.id), expected_version=latest.version)
+
+
+@pytest.mark.asyncio
+async def test_pinned_git_workspace_materialization_failure_cleans_partial_workspace(services, tmp_path, monkeypatch):
+    service, github, _, _ = services
+    source = tmp_path / "original-repo-1"
+    subprocess.run(("git", "-C", str(source), "init", "-q"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.email", "test@example.com"), check=True)
+    subprocess.run(("git", "-C", str(source), "config", "user.name", "Test"), check=True)
+    (source / "file.txt").write_text("one\n")
+    subprocess.run(("git", "-C", str(source), "add", "."), check=True)
+    subprocess.run(("git", "-C", str(source), "commit", "-qm", "one"), check=True)
+    commit = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD")).decode().strip()
+    tree = subprocess.check_output(("git", "-C", str(source), "rev-parse", "HEAD^{tree}")).decode().strip()
+    snapshot = RepoSnapshot(snapshot_id="pin-failure", repo_id="repo-1", commit_sha=commit, tree_sha=tree,
+        profile_schema_version=1, profile={"files": []}, profile_digest="a" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    item = await service.open("repo-1", "github-issue:pin-failure", "issue", "Issue", snapshot_id=snapshot.snapshot_id)
+    provider = GitWorkspaceSnapshotProvider(github, service.workspaces)
+    original_run = provider._run
+
+    async def fail_worktree(argv, **kwargs):
+        if "worktree" in argv and "add" in argv:
+            raise GitWorkspaceError("injected_worktree_failure")
+        return await original_run(argv, **kwargs)
+
+    monkeypatch.setattr(provider, "_run", fail_worktree)
+    before = set(service.workspaces.root.iterdir())
+    with pytest.raises(GitWorkspaceError, match="injected_worktree_failure"):
+        await provider.prepare(item)
+    after = set(service.workspaces.root.iterdir())
+    assert after - before == {next(path for path in after - before if (path / "metadata.json").exists())}
+    failed_workspace = next(path for path in after - before if (path / "metadata.json").exists())
+    assert not (failed_workspace / ".git-store").exists()
+    assert not (failed_workspace / "repo").exists()
+
+
+@pytest.mark.asyncio
+async def test_git_workspace_cleanup_can_retry_after_store_removal_failure(services, monkeypatch):
+    service, _, _, _ = services
+    workspace = await service.workspaces.create()
+    metadata_path, metadata = service.workspaces._metadata(workspace.workspace_id)
+    metadata["git_store_dir"] = ".git-store"
+    store = metadata_path.parent / ".git-store"
+    store.mkdir()
+    (store / "placeholder").write_text("x")
+    metadata_path.write_text(json.dumps(metadata))
+    original_rmtree = shutil.rmtree
+    failed = False
+
+    def fail_once(path, *args, **kwargs):
+        nonlocal failed
+        if Path(path) == store and not failed:
+            failed = True
+            raise OSError("injected cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("app.workspaces.service.shutil.rmtree", fail_once)
+    with pytest.raises(OSError, match="injected cleanup failure"):
+        await service.workspaces.cleanup(workspace.workspace_id)
+    assert workspace.repo_path.exists()
+    monkeypatch.setattr("app.workspaces.service.shutil.rmtree", original_rmtree)
+    await service.workspaces.cleanup(workspace.workspace_id)
+    assert not workspace.repo_path.exists()
+    assert not store.exists()
+
+
+@pytest.mark.asyncio
 async def test_lifecycle_mapping_preserves_run_authority_and_unknown_side_effect_waits(services):
     service, _, _, runs = services
     item = await service.open("repo-1", "github-pr:11", "pull_request", "Lifecycle")
@@ -256,6 +695,36 @@ async def test_lifecycle_mapping_preserves_run_authority_and_unknown_side_effect
     assert service.map_run_status("waiting") == "waiting"
     assert service.map_run_status("failed") == "failed"
     assert service.map_run_status("cancelled") == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_maps_review_draft_and_finding_states(services):
+    from app.runs.models import PendingAction
+
+    service, _, _, runs = services
+    item = await service.open("repo-1", "scan-finding:lifecycle", "finding", "Finding")
+    item = await service.set_status(item.work_item_id, "suggested", expected_version=item.version)
+    assert item.status == "suggested"
+    item = await service.set_status(item.work_item_id, "accepted", expected_version=item.version)
+
+    session = await service.ensure_session(item.work_item_id)
+    item = await services[1].get_work_item(item.work_item_id)
+    run = await runs.create_session_run(session.id, "assistant", {"message": "review"}, service.managed_repo_1,
+        "request-review-lifecycle")
+    item = await service.attach_run(item.work_item_id, str(run.id), expected_version=item.version)
+    run = await runs.update_status(run.id, "running", expected_version=run.version)
+    action = PendingAction(action_id="approve", reason="approve_changes", allowed_actions=["approve_action"],
+        business_version=1, action_type="changeset_approval")
+    await runs.update_status(run.id, "waiting", expected_version=run.version, pending_action=action)
+    item = await service.sync_status(item.work_item_id)
+    assert item.status == "review_ready"
+
+    run = await runs.get_run(run.id)
+    await runs.update_status(run.id, "completed", expected_version=run.version, pending_action=None, stage="draft_ready")
+    item = await service.sync_status(item.work_item_id)
+    assert item.status == "draft_ready"
+    assert service.map_run_status("timed_out") == "stale"
+    assert service.map_run_status("unknown") == "waiting"
 
 
 @pytest.mark.asyncio

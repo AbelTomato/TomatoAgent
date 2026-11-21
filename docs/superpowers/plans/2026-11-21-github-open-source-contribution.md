@@ -176,13 +176,15 @@
 - `WorkItemService.recover_incomplete() -> list[RecoveryObservation]` delegates execution classification to existing recovery logic.
 - Repository context is an immutable, versioned reference; task state stores its digest/commit and never copies an unbounded full repository into Session metadata.
 
-- [ ] **Step 1: Inspect current workspace/sandbox and ChangeSet contracts** with a temporary real Git repository; record whether source isolation, diff collection, apply approval, cancellation and cleanup satisfy the required boundary before changing interfaces.
-- [ ] **Step 2: Test Work Item/session behavior**: two items in one repo receive distinct sessions; repeated open for the same `(repo_id, thread_key)` reuses identity; two repositories never share a session; concurrent creation remains unique.
-- [ ] **Step 3: Test task lifecycle mapping** for suggested, accepted, running, waiting, review-ready, draft-ready, completed, rejected, stale and failed states; Run remains execution authority.
-- [ ] **Step 4: Reuse existing ChangeSet path** if real repository execution can be isolated. Otherwise add a narrow worktree backend contract that prepares a temporary Git worktree at a pinned commit, exports a ChangeSet, verifies cleanup and never writes the original checkout.
-- [ ] **Step 5: Bind Work Items to Runtime Sessions/Runs** transactionally where possible; when creation crosses repositories, persist an explicit recoverable intermediate state rather than claiming atomic completion.
-- [ ] **Step 6: Test restart and recovery** with pending, running, waiting and completed items; unknown filesystem side effects stay waiting and are never replayed automatically.
-- [ ] **Step 7: Run** focused Work Item, session, Run, execution recovery and workspace tests.
+- [x] **Step 1: Inspect current workspace/sandbox and ChangeSet contracts** with a temporary real Git repository; record whether source isolation, diff collection, apply approval, cancellation and cleanup satisfy the required boundary before changing interfaces.
+- [x] **Step 2: Test Work Item/session behavior**: two items in one repo receive distinct sessions; repeated open for the same `(repo_id, thread_key)` reuses identity; two repositories never share a session; concurrent creation remains unique.
+- [x] **Step 3: Test task lifecycle mapping** for suggested, accepted, running, waiting, review-ready, draft-ready, completed, rejected, stale and failed states; Run remains execution authority.
+- [x] **Step 4: Add a narrow pinned-worktree backend** that verifies the pinned commit/tree/blob contents, provides the existing workspace diff/cleanup behavior, and never writes the original checkout. Formal ChangeSet approval/application remains in Task 9.
+- [x] **Step 5: Bind Work Items to Runtime Sessions/Runs** transactionally where possible; when creation crosses repositories, persist an explicit recoverable intermediate state rather than claiming atomic completion.
+- [x] **Step 6: Test restart and recovery** with pending, running, waiting and completed items; unknown filesystem side effects stay waiting and are never replayed automatically.
+- [x] **Step 7: Run** focused Work Item, session, Run, execution recovery and workspace tests.
+
+Task 3 implementation boundary: pinned workspace preparation requires Git 2.31 or newer and a normal checkout with an in-repository object store. Linked worktrees, external object stores, missing partial-clone objects and unsupported file paths fail closed. Command execution, approved ChangeSet application and GitHub writes remain unavailable until later tasks.
 
 ### Task 4：加入 GitHub 只读 API 与 PR 同步
 

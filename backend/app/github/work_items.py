@@ -39,12 +39,14 @@ class WorkItemService:
         "cancelled": "rejected",
         "timed_out": "stale",
     }
-    def __init__(self, repository_store, sessions, *, runs=None, execution_worker=None, workspaces=None):
+    def __init__(self, repository_store, sessions, *, runs=None, execution_worker=None, workspaces=None,
+                 git_workspace_provider=None):
         self.repository = repository_store
         self.sessions = sessions
         self.runs = runs
         self.execution_worker = execution_worker
         self.workspaces = workspaces
+        self.git_workspace_provider = git_workspace_provider
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._lock_guard = asyncio.Lock()
 
@@ -95,7 +97,7 @@ class WorkItemService:
                 try:
                     item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
                 except GitHubRepositoryConflict as exc:
-                    if str(exc) != "work_item_version_conflict":
+                    if str(exc) not in {"work_item_version_conflict", "work_item_session_conflict"}:
                         raise
                     item = await self.repository.get_work_item(work_item_id)
                     if item is None:
@@ -111,7 +113,7 @@ class WorkItemService:
                 try:
                     item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
                 except GitHubRepositoryConflict as exc:
-                    if str(exc) != "work_item_version_conflict":
+                    if str(exc) not in {"work_item_version_conflict", "work_item_session_conflict"}:
                         raise
                     item = await self.repository.get_work_item(work_item_id)
                     if item is None:
@@ -172,6 +174,14 @@ class WorkItemService:
                 raise RuntimeError("work_item_session_unavailable")
             return session
 
+    async def prepare_workspace(self, work_item_id: str):
+        if self.git_workspace_provider is None:
+            raise RuntimeError("pinned_git_workspace_provider_unavailable")
+        item = await self.repository.get_work_item(work_item_id)
+        if item is None:
+            raise KeyError("work_item_not_found")
+        return await self.git_workspace_provider.prepare(item)
+
     async def attach_run(self, work_item_id: str, run_id: str, expected_version: int) -> WorkItem:
         if self.runs is None:
             raise RuntimeError("authoritative_run_repository_required")
@@ -206,6 +216,19 @@ class WorkItemService:
                 source_path = metadata.get("source_repo_path")
                 if original is None or not source_path or str(original.repo_path) != source_path:
                     raise ValueError("workspace_repository_mismatch")
+                if item.snapshot_id and (
+                    metadata.get("github_work_item_id") != item.work_item_id
+                    or metadata.get("github_repo_id") != item.repo_id
+                    or metadata.get("github_snapshot_id") != item.snapshot_id
+                    or metadata.get("pinned_commit_sha") != item.commit_sha
+                    or metadata.get("github_profile_digest") != item.profile_digest
+                ):
+                    raise ValueError("workspace_snapshot_mismatch")
+                if item.snapshot_id:
+                    pinned_snapshot = await self.repository.get_snapshot(item.snapshot_id)
+                    if (pinned_snapshot is None or metadata.get("pinned_tree_sha") != pinned_snapshot.tree_sha
+                            or metadata.get("source_workspace_id") != binding.workspace_id):
+                        raise ValueError("workspace_snapshot_mismatch")
             except ValueError:
                 raise
             except (KeyError, OSError) as exc:

@@ -274,6 +274,20 @@ class WorkspaceService:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
+    async def write_bytes(self, workspace_id: str, relative_path: str, data: bytes) -> None:
+        if not isinstance(data, bytes) or len(data) > self.max_file_bytes:
+            raise ValueError("File too large")
+        path = self.resolve(workspace_id, relative_path, write=True)
+        if path.exists() and not path.is_file():
+            raise WorkspacePathError("Only regular files are allowed")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for component in (path, *path.parents):
+            if component == self.root_path(workspace_id):
+                break
+            if component.is_symlink() or (hasattr(component, "is_junction") and component.is_junction()):
+                raise WorkspacePathError("Symbolic links are not allowed")
+        path.write_bytes(data)
+
     async def diff(self, workspace_id: str) -> str:
         _, metadata = self._metadata(workspace_id)
         if metadata.get("mode") == "original":
@@ -312,9 +326,19 @@ class WorkspaceService:
             raise ValueError("Cannot cleanup original workspace; use unregister")
         if metadata["status"] == "cleaned":
             return
-        repo = self.resolve(workspace_id, "")
         try:
-            shutil.rmtree(repo)
+            git_store = metadata.get("git_store_dir")
+            if git_store:
+                relative = Path(git_store)
+                if relative.is_absolute() or ".." in relative.parts or relative.parts != (".git-store",):
+                    raise WorkspacePathError("Invalid managed Git store location")
+                store = path.parent / relative
+                if store.exists():
+                    shutil.rmtree(store, ignore_errors=False)
+            repo = self._directory(workspace_id) / "repo"
+            if repo.exists():
+                self._reject_links(repo)
+                shutil.rmtree(repo)
         except OSError:
             metadata["events"].append({"event_type": "workspace.cleanup_failed",
                                        "created_at": datetime.now(timezone.utc).isoformat(),
@@ -325,6 +349,28 @@ class WorkspaceService:
         metadata["events"].append({"event_type": "workspace.cleaned",
                                    "created_at": datetime.now(timezone.utc).isoformat()})
         path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    async def create_git_snapshot_workspace(self, *, source_repo_path: Path, source_workspace_id: str,
+                                            work_item_id: str, repo_id: str, snapshot_id: str,
+                                            commit_sha: str, tree_sha: str, profile_digest: str,
+                                            git_store_dir: str = ".git-store") -> WorkspaceRecord:
+        if git_store_dir != ".git-store":
+            raise ValueError("invalid_git_store_dir")
+        workspace = await self.create()
+        metadata_path, metadata = self._metadata(workspace.workspace_id)
+        metadata.update({
+            "source_repo_path": str(Path(source_repo_path).resolve()),
+            "source_workspace_id": source_workspace_id,
+            "github_work_item_id": work_item_id,
+            "github_repo_id": repo_id,
+            "github_snapshot_id": snapshot_id,
+            "pinned_commit_sha": commit_sha,
+            "pinned_tree_sha": tree_sha,
+            "github_profile_digest": profile_digest,
+            "git_store_dir": git_store_dir,
+        })
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        return workspace
 
     async def record_artifact_ref(self, workspace_id: str, artifact_ref: dict) -> None:
         path, metadata = self._metadata(workspace_id)
