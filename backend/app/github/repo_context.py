@@ -52,6 +52,18 @@ class RepoSnapshotInput:
     history_shas: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class _StoredSnapshot:
+    snapshot_id: str
+    repo_id: str
+    commit_sha: str
+    tree_sha: str
+    profile_schema_version: int
+    profile: dict[str, Any]
+    profile_digest: str
+    created_at: datetime | None = None
+
+
 def _sha(value: Any, *, field: str) -> str:
     if not isinstance(value, str) or len(value) not in (40, 64) or any(c not in "0123456789abcdef" for c in value):
         raise RepoContextError(f"invalid_{field}")
@@ -109,6 +121,7 @@ class RepoContextProvider:
             raise RepoContextError("repository_not_registered")
         if not isinstance(binding, RepositoryBinding) or binding.project_id != expected_project_id:
             raise RepoContextError("project_scope_mismatch")
+        await self._validate_registered_scope(binding)
         try:
             result = await self.bridge.call(
                 "inspect_repository", {"workspace_id": binding.workspace_id},
@@ -119,6 +132,12 @@ class RepoContextProvider:
             raise RepoContextError("repository_inspection_failed") from exc
         if not isinstance(result, dict):
             raise RepoContextError("invalid_repository_inspection")
+        if result.get("dirty") is True:
+            raise RepoContextError("repository_dirty")
+        if result.get("workspace_id") != binding.workspace_id:
+            raise RepoContextError("workspace_scope_mismatch")
+        if result.get("truncated") is True or result.get("omitted_large_files") is True:
+            raise RepoContextError("profile_incomplete")
         commit_sha = _sha(result.get("commit_sha"), field="commit_sha")
         tree_sha = _sha(result.get("tree_sha"), field="tree_sha")
         raw_files = result.get("files", [])
@@ -190,6 +209,30 @@ class RepoContextProvider:
             return []
         return sorted({path for item in value if (path := _safe_path(item)) is not None})
 
+    async def _validate_registered_scope(self, binding: RepositoryBinding) -> None:
+        validator = getattr(self.repository_store, "validate_repository_scope", None)
+        if validator is not None:
+            valid = await validator(binding)
+            if valid is not True:
+                raise RepoContextError("workspace_scope_mismatch")
+            return
+        database_path = getattr(self.repository_store, "database_path", None)
+        if database_path is None:
+            return
+        try:
+            async with aiosqlite.connect(database_path) as db:
+                row = await (await db.execute(
+                    "SELECT 1 FROM github_repositories r "
+                    "JOIN desktop_project_metadata p ON p.project_id=r.project_id "
+                    "JOIN project_directories d ON d.project_id=r.project_id AND d.workspace_id=r.workspace_id "
+                    "WHERE r.repo_id=? AND r.project_id=? AND r.workspace_id=?",
+                    (binding.repo_id, binding.project_id, binding.workspace_id),
+                )).fetchone()
+        except aiosqlite.Error as exc:
+            raise RepoContextError("workspace_scope_unavailable") from exc
+        if row is None:
+            raise RepoContextError("workspace_scope_mismatch")
+
 
 class RepoContextService:
     def __init__(self, provider: RepoContextProvider, repository_store):
@@ -212,11 +255,17 @@ class RepoContextService:
                 )).fetchone()
             if row:
                 try:
-                    return RepoSnapshot(snapshot_id=row[0], repo_id=row[1], commit_sha=row[2], tree_sha=row[3],
-                                        profile_schema_version=row[4], profile=json.loads(row[5]),
-                                        profile_digest=row[6], created_at=datetime.fromisoformat(row[7]))
+                    profile = json.loads(row[5])
+                    created_at = datetime.fromisoformat(row[7])
                 except (TypeError, ValueError, json.JSONDecodeError):
                     raise RepoContextError("snapshot_corrupt")
+                if row[4] == PROFILE_SCHEMA_VERSION:
+                    return RepoSnapshot(snapshot_id=row[0], repo_id=row[1], commit_sha=row[2], tree_sha=row[3],
+                                        profile_schema_version=row[4], profile=profile,
+                                        profile_digest=row[6], created_at=created_at)
+                return _StoredSnapshot(snapshot_id=row[0], repo_id=row[1], commit_sha=row[2], tree_sha=row[3],
+                                       profile_schema_version=row[4], profile=profile,
+                                       profile_digest=row[6], created_at=created_at)
         return None
 
     async def refresh(self, repo_id: str) -> RepoSnapshot:

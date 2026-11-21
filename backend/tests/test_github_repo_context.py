@@ -1,4 +1,5 @@
 import hashlib
+import subprocess
 from dataclasses import dataclass
 
 import pytest
@@ -52,6 +53,7 @@ def binding():
 
 def inspection(**overrides):
     value = {
+        "workspace_id": "workspace-1",
         "commit_sha": SHA,
         "tree_sha": TREE,
         "files": [
@@ -80,6 +82,17 @@ async def test_provider_requires_registered_binding_and_expected_project():
         )
     with pytest.raises(RepoContextError, match="project_scope_mismatch"):
         await provider.inspect("repo-1", expected_project_id="other-project")
+    bridge.result = inspection(workspace_id="other-workspace")
+    with pytest.raises(RepoContextError, match="workspace_scope_mismatch"):
+        await provider.inspect("repo-1", expected_project_id="project-1")
+
+    class RemovedWorkspaceStore(FakeStore):
+        async def validate_repository_scope(self, binding):
+            return False
+
+    removed = RepoContextProvider(bridge, RemovedWorkspaceStore(binding()), grant="g", session_id="s", run_id="r")
+    with pytest.raises(RepoContextError, match="workspace_scope_mismatch"):
+        await removed.inspect("repo-1", expected_project_id="project-1")
 
 
 @pytest.mark.asyncio
@@ -150,3 +163,58 @@ async def test_interrupted_refresh_does_not_replace_previous_snapshot():
         await service.refresh("repo-1")
     assert await store.get_latest_snapshot("repo-1") == previous
     assert service.last_attempt["status"] == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_refresh_rejects_dirty_worktree_and_keeps_clean_snapshot():
+    store = FakeStore(binding())
+    bridge = FakeBridge(inspection())
+    service = RepoContextService(RepoContextProvider(bridge, store, grant="g", session_id="s", run_id="r"), store)
+    previous = await service.refresh("repo-1")
+    bridge.result = inspection(commit_sha="c" * 40, tree_sha="d" * 40, dirty=True)
+    with pytest.raises(RepoContextError, match="repository_dirty"):
+        await service.refresh("repo-1")
+    assert await store.get_latest_snapshot("repo-1") == previous
+
+
+@pytest.mark.asyncio
+async def test_schema_version_two_is_stale_and_forces_full_rebuild():
+    class Legacy:
+        snapshot_id = "legacy"
+        repo_id = "repo-1"
+        commit_sha = "z" * 40
+        tree_sha = "y" * 40
+        profile_schema_version = 2
+        profile = {"files": []}
+
+    store = FakeStore(binding(), snapshots=[Legacy()])
+    bridge = FakeBridge(inspection(commit_sha="c" * 40, tree_sha="d" * 40))
+    service = RepoContextService(RepoContextProvider(bridge, store, grant="g", session_id="s", run_id="r"), store)
+    rebuilt = await service.refresh("repo-1")
+    assert rebuilt.profile["full_rebuild"] is True
+
+
+def test_real_git_fixture_has_two_commits_and_force_reset_metadata(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+    subprocess.check_call(["git", "-C", str(root), "init", "-q"])
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "Test")
+    (root / "README.md").write_text("one")
+    (root / "removed.txt").write_text("gone")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    first = git("rev-parse", "HEAD")
+    (root / "README.md").write_text("two")
+    (root / "removed.txt").unlink()
+    (root / "new.py").write_text("new")
+    git("add", "-A")
+    git("commit", "-qm", "second")
+    second = git("rev-parse", "HEAD")
+    assert first != second
+    changed = git("diff", "--name-only", f"{first}..{second}").splitlines()
+    assert changed == ["README.md", "new.py", "removed.txt"]
+    subprocess.check_call(["git", "-C", str(root), "reset", "--hard", first], stdout=subprocess.DEVNULL)
+    assert git("rev-parse", "HEAD") == first
