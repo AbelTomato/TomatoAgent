@@ -28,6 +28,7 @@ class DesktopBridgeRequest(BaseModel):
         "list_entries",
         "search_text",
         "read_file",
+        "inspect_repository",
         "apply_changeset",
         "inspect_commit",
         "revoke_run",

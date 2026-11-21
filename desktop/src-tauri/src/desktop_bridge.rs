@@ -5,6 +5,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -345,6 +346,7 @@ pub fn validate_request(
         "list_entries"
             | "search_text"
             | "read_file"
+            | "inspect_repository"
             | "apply_changeset"
             | "inspect_commit"
             | "revoke_run"
@@ -881,6 +883,9 @@ impl WorkspaceBroker {
             "list_entries" => list_entries(&grant.root, &grant.root_identity, &request.payload),
             "search_text" => search_text(&grant.root, &grant.root_identity, &request.payload),
             "read_file" => read_file(&grant.root, &grant.root_identity, &request.payload),
+            "inspect_repository" => {
+                inspect_repository(&grant.root, &grant.root_identity, &request.payload)
+            }
             _ => Err("bridge_operation_rejected"),
         }
     }
@@ -1981,6 +1986,146 @@ fn read_file(root: &Path, identity: &RootIdentity, payload: &Value) -> Result<Va
     )
 }
 
+/// Return a bounded, tracked-file view of the registered repository. The only
+/// command arguments are constants owned by this host; no request field is
+/// interpreted as an executable, argument vector, or filesystem path.
+fn inspect_repository(
+    root: &Path,
+    identity: &RootIdentity,
+    payload: &Value,
+) -> Result<Value, &'static str> {
+    let Some(object) = payload.as_object() else {
+        return Err("bridge_invalid_request");
+    };
+    if object.keys().any(|key| key != "workspace_id")
+        || object
+            .get("workspace_id")
+            .is_some_and(|value| !value.is_string())
+    {
+        return Err("bridge_invalid_request");
+    }
+    let secure_root = SecureRoot::open(root, identity)?;
+    let commit = fixed_git_output(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let tree = fixed_git_output(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let commit = String::from_utf8(commit)
+        .map_err(|_| "repository_not_git")?
+        .trim()
+        .to_owned();
+    let tree = String::from_utf8(tree)
+        .map_err(|_| "repository_not_git")?
+        .trim()
+        .to_owned();
+    if commit.len() != 40
+        || tree.len() != 40
+        || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !tree.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("repository_not_git");
+    }
+    let history_output = fixed_git_output(root, &["rev-list", "--max-count=256", "HEAD"])?;
+    let history = String::from_utf8(history_output)
+        .map_err(|_| "repository_not_git")?
+        .lines()
+        .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let listing = fixed_git_output(root, &["ls-files", "--stage", "-z", "--"])?;
+    let mut files = Vec::new();
+    let mut documents = serde_json::Map::new();
+    for record in listing.split(|byte| *byte == 0) {
+        if record.is_empty() || files.len() >= MAX_LIST_ENTRIES {
+            break;
+        }
+        let Ok(record) = std::str::from_utf8(record) else {
+            continue;
+        };
+        let Some((metadata, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let Some((mode, _blob_and_stage)) = metadata.split_once(' ') else {
+            continue;
+        };
+        if mode == "120000" {
+            continue;
+        }
+        let path_payload = serde_json::json!({"relative_path": path});
+        let relative = match relative_path(&path_payload) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let file = match secure_root.open_relative(&relative, false) {
+            Ok(value) => value,
+            Err("workspace_link_rejected") => continue,
+            Err(_) => continue,
+        };
+        let metadata = file.metadata().map_err(|_| "workspace_read_denied")?;
+        if !metadata.is_file() || has_multiple_links(&metadata, &file) {
+            continue;
+        }
+        if metadata.len() > MAX_READ_BYTES as u64 {
+            continue;
+        }
+        let bytes = read_limited(file, MAX_READ_BYTES)?;
+        let lower_path = path.to_ascii_lowercase();
+        let document_name = lower_path.rsplit('/').next().unwrap_or_default();
+        if matches!(
+            document_name,
+            "readme"
+                | "readme.md"
+                | "readme.rst"
+                | "readme.txt"
+                | "agents.md"
+                | "contributing.md"
+                | "code_of_conduct.md"
+                | "security.md"
+                | "pyproject.toml"
+                | "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "cargo.toml"
+                | "cargo.lock"
+                | "go.mod"
+                | "requirements.txt"
+        ) {
+            if let Ok(content) = String::from_utf8(bytes.clone()) {
+                documents.insert(
+                    relative.to_string_lossy().replace('\\', "/"),
+                    Value::String(content),
+                );
+            }
+        }
+        files.push(serde_json::json!({
+            "path": relative.to_string_lossy().replace('\\', "/"),
+            "size": bytes.len(),
+            "mode": u32::from_str_radix(mode, 8).unwrap_or_default(),
+            "sha256": sha256_bytes(&bytes),
+        }));
+    }
+    let truncated = files.len() >= MAX_LIST_ENTRIES;
+    Ok(serde_json::json!({
+        "commit_sha": commit,
+        "tree_sha": tree,
+        "history_shas": history,
+        "files": files,
+        "documents": Value::Object(documents),
+        "truncated": truncated,
+    }))
+}
+
+fn fixed_git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>, &'static str> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|_| "repository_not_git")?;
+    if !output.status.success() {
+        return Err("repository_not_git");
+    }
+    Ok(output.stdout)
+}
+
 fn read_limited(file: File, limit: usize) -> Result<Vec<u8>, &'static str> {
     let mut bytes = Vec::with_capacity(limit.min(8192));
     file.take((limit + 1) as u64)
@@ -2117,9 +2262,57 @@ mod tests {
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
+    use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static BRIDGE_LISTENER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn inspect_repository_returns_fixed_git_metadata_without_request_paths() {
+        let temporary =
+            std::env::temp_dir().join(format!("workspace-git-inspect-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temporary).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-C", temporary.to_str().unwrap()])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(temporary.join("README.md"), "hello").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "initial"]);
+
+        let mut broker = WorkspaceBroker::default();
+        let grant = broker
+            .authorize_run("session-1", "run-1", "project-1", &temporary)
+            .unwrap();
+        let mut request = request();
+        request.operation = "inspect_repository".into();
+        request.grant = grant;
+        request.payload = serde_json::json!({"workspace_id": "workspace-1"});
+        let result = broker.execute(&request, super::now_ms()).unwrap();
+        assert_eq!(result["files"][0]["path"], "README.md");
+        assert_eq!(result["files"][0]["size"], 5);
+        assert_eq!(result["history_shas"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            broker
+                .execute(
+                    &BridgeRequest {
+                        payload: serde_json::json!({"argv": ["status"]}),
+                        ..request
+                    },
+                    super::now_ms(),
+                )
+                .unwrap_err(),
+            "bridge_invalid_request"
+        );
+        let _ = std::fs::remove_dir_all(temporary);
+    }
 
     #[test]
     fn workspace_broker_requires_exact_run_project_grant_and_reads_registered_root_only() {
