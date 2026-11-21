@@ -21,6 +21,7 @@ class GitHubRepositoryStore:
         async with aiosqlite.connect(self.database_path) as db:
             await db.execute("PRAGMA foreign_keys=ON")
             await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("BEGIN IMMEDIATE")
             await db.executescript("""
                 CREATE TABLE IF NOT EXISTS github_schema_migrations (
                     version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL

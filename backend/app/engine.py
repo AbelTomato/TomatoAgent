@@ -13,10 +13,10 @@ class ApplicationEngine:
         dependencies = self.dependencies
         for component, method in (
             (dependencies.session_repository, "init"),
-            (getattr(dependencies, "github_repository_store", None), "init"),
             (dependencies.memory_repository, "init"),
             (getattr(dependencies, "layered_memory_repository", None), "init"),
             (dependencies.project_service, "initialize"),
+            (getattr(dependencies, "github_repository_store", None), "init"),
             (dependencies.run_repository, "init"),
             (dependencies.knowledge_repository, "init"),
             (dependencies.writing_repository, "init"),

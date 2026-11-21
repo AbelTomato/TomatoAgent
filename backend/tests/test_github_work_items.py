@@ -1,6 +1,6 @@
 import asyncio
 import subprocess
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import aiosqlite
 import pytest
@@ -103,6 +103,32 @@ async def test_pending_session_binding_reconciles_after_service_restart(services
     session = await restarted.ensure_session(item.work_item_id)
     assert str(session.id) == pending_id
     assert (await github.get_work_item(item.work_item_id)).binding_state == "bound"
+
+
+@pytest.mark.asyncio
+async def test_deleted_pending_session_gets_fresh_uuid_after_restart(services):
+    service, github, sessions, runs = services
+    item = await service.open("repo-1", "github-issue:pending-deleted", "issue", "Pending")
+    pending_id = str(uuid4())
+    await github.prepare_session_binding(item.work_item_id, pending_id, expected_version=item.version)
+    await sessions.create_session({}, session_id=UUID(pending_id))
+    await sessions.delete_session(UUID(pending_id))
+    restarted = WorkItemService(github, sessions, runs=runs)
+    session = await restarted.ensure_session(item.work_item_id)
+    assert str(session.id) != pending_id
+    assert session.status != "deleted"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_store_initialization_is_migration_safe(tmp_path):
+    path = tmp_path / "concurrent.sqlite3"
+    async with aiosqlite.connect(path) as db:
+        await db.executescript("CREATE TABLE desktop_project_metadata(project_id TEXT PRIMARY KEY); CREATE TABLE sessions(id TEXT PRIMARY KEY);")
+        await db.commit()
+    await asyncio.gather(*(GitHubRepositoryStore(path).init() for _ in range(8)))
+    async with aiosqlite.connect(path) as db:
+        rows = await db.execute_fetchall("SELECT version FROM github_schema_migrations ORDER BY version")
+    assert [row[0] for row in rows] == [1, 2]
 
 
 @pytest.mark.asyncio

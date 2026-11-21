@@ -88,7 +88,11 @@ class WorkItemService:
                     "github_profile_digest": item.profile_digest,
                 })
             session_id = UUID(item.pending_session_id) if item.binding_state == "session_binding_pending" and item.pending_session_id else uuid4()
-            if item.binding_state != "session_binding_pending":
+            pending_existing = await self.sessions.get_session(session_id) if item.binding_state == "session_binding_pending" else None
+            if pending_existing is not None and pending_existing.status == "deleted":
+                session_id = uuid4()
+                item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
+            elif item.binding_state != "session_binding_pending":
                 item = await self.repository.prepare_session_binding(item.work_item_id, str(session_id), expected_version=item.version)
             existing_pending = await self.sessions.get_session(session_id)
             if existing_pending is None:
@@ -150,8 +154,13 @@ class WorkItemService:
         binding = await self.repository.get_repository(item.repo_id)
         if run.workspace_id and binding and run.workspace_id == binding.workspace_id:
             raise ValueError("original_workspace_forbidden")
-        if run.workspace_id and self.workspaces is not None:
-            record = await self.workspaces.get(run.workspace_id)
+        if run.workspace_id:
+            if self.workspaces is None:
+                raise RuntimeError("workspace_authority_required")
+            try:
+                record = await self.workspaces.get(run.workspace_id)
+            except (KeyError, ValueError, OSError) as exc:
+                raise ValueError("workspace_not_found") from exc
             if record.mode != "managed":
                 raise ValueError("original_workspace_forbidden")
         try:
