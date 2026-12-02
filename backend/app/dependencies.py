@@ -42,6 +42,8 @@ from app.workspaces.service import WorkspaceService
 from app.github.repository import GitHubRepositoryStore
 from app.github.work_items import WorkItemService
 from app.github.git_workspace import GitWorkspaceSnapshotProvider
+from app.github.client import GitHubClient
+from app.github.service import GitHubRemoteService
 from app.execution.repository import ExecutionRepository
 from app.execution.worker import ExecutionWorker
 from app.execution.desktop_backend import ExecutionBackend, UnavailableExecutionBackend
@@ -61,6 +63,8 @@ class UnconfiguredLLM:
 class AppDependencies:
     github_repository_store: GitHubRepositoryStore
     work_item_service: WorkItemService
+    github_client: GitHubClient
+    github_remote_service: GitHubRemoteService
     session_repository: SessionRepository
     run_repository: RunRepository
     knowledge_repository: KnowledgeRepository
@@ -320,11 +324,15 @@ def build_app_dependencies(config: Settings) -> AppDependencies:
     )
     execution_worker.stage_recovery_factory = task_service.recover_stage
     execution_worker.queue_dispatcher = task_service.dispatch_queue
+    work_item_service = WorkItemService(github_repository_store, session_repository, runs=run_repository,
+        workspaces=workspace_service,
+        git_workspace_provider=GitWorkspaceSnapshotProvider(github_repository_store, workspace_service))
+    github_client = GitHubClient()
     return AppDependencies(
         github_repository_store=github_repository_store,
-        work_item_service=WorkItemService(github_repository_store, session_repository, runs=run_repository,
-                                           workspaces=workspace_service,
-                                           git_workspace_provider=GitWorkspaceSnapshotProvider(github_repository_store, workspace_service)),
+        work_item_service=work_item_service,
+        github_client=github_client,
+        github_remote_service=GitHubRemoteService(github_repository_store, github_client),
         session_repository=session_repository,
         run_repository=run_repository,
         knowledge_repository=knowledge_repository,

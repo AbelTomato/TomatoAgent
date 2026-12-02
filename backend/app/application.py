@@ -12,6 +12,7 @@ from app.api.workspaces import router as workspaces_router
 from app.api.projects import router as projects_router
 from app.api.tasks import router as tasks_router
 from app.api.traces import router as traces_router
+from app.api.github import router as github_router
 from app.dependencies import build_app_dependencies, create_runtime
 from app.engine import ApplicationEngine
 from app.settings import Settings, settings
@@ -70,4 +71,5 @@ def create_app(config: Settings | None = None) -> FastAPI:
     app.include_router(projects_router)
     app.include_router(tasks_router)
     app.include_router(traces_router)
+    app.include_router(github_router)
     return app

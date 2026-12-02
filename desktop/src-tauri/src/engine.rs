@@ -197,6 +197,68 @@ mod tests {
     }
 
     #[test]
+    fn github_credential_is_sent_only_as_a_local_request_header() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 2048];
+            loop {
+                let count = stream.read(&mut chunk).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if request.len() >= header_end + 4 + content_length {
+                    let full = String::from_utf8_lossy(&request);
+                    assert!(headers.contains("x-tomato-github-credential: github-secret"));
+                    let body = &full[header_end + 4..header_end + 4 + content_length];
+                    assert!(!body.contains("github-secret"));
+                    let response = b"{\"ok\":true}";
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.len()).unwrap();
+                    stream.write_all(response).unwrap();
+                    return;
+                }
+            }
+            panic!("incomplete local request")
+        });
+        let engine = EngineManager::new().unwrap();
+        let response = engine
+            .request_for(
+                port,
+                "engine-token",
+                "instance",
+                "desktop-client",
+                None,
+                "POST",
+                "/api/github/remote/read",
+                Some(serde_json::json!({"operation":"refresh_repository","repo_id":"repo-id"})),
+                Some("github-secret"),
+            )
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(response["body"]["ok"], true);
+    }
+
+    #[test]
     fn trace_consumer_authenticates_polls_and_persists_a_runtime_span() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -2131,6 +2193,7 @@ impl EngineManager {
             "POST",
             "/api/desktop/attach",
             None,
+            None,
         );
         if attach.is_err() {
             let _ = child.kill();
@@ -2189,6 +2252,7 @@ impl EngineManager {
         method: &str,
         path: &str,
         body: Option<Value>,
+        github_credential: Option<&str>,
     ) -> Result<Value, String> {
         if !path.starts_with("/api/") || path.contains("..") || path.contains('#') {
             return Err("助手请求路径无效".into());
@@ -2206,6 +2270,9 @@ impl EngineManager {
         }
         if let Some(owner) = owner {
             request = request.header("X-Tomato-Owner", owner);
+        }
+        if let Some(credential) = github_credential {
+            request = request.header("X-Tomato-GitHub-Credential", credential);
         }
         if let Some(body) = body {
             request = request.json(&body);
@@ -2235,7 +2302,31 @@ impl EngineManager {
             method,
             path,
             body,
+            None,
         )
+    }
+
+    pub fn github_remote_read(&self, credential: &str, body: Value) -> Result<Value, String> {
+        if credential.is_empty()
+            || credential.len() > 4096
+            || credential.chars().any(char::is_whitespace)
+        {
+            return Err("GitHub 凭据无效".into());
+        }
+        let state = self.process.lock().map_err(|_| "助手引擎状态不可用")?;
+        let process = state.as_ref().ok_or("助手引擎尚未启动")?;
+        let response = self.request_for(
+            process.identity.port,
+            &process.token,
+            &process.identity.service_instance_id,
+            &process.client,
+            None,
+            "POST",
+            "/api/github/remote/read",
+            Some(body),
+            Some(credential),
+        )?;
+        Ok(response.get("body").cloned().unwrap_or(Value::Null))
     }
 
     pub fn authorize_project_read(
@@ -2418,6 +2509,7 @@ impl EngineManager {
             Some(&process.owner),
             "POST",
             "/api/desktop/close",
+            None,
             None,
         );
         let shutdown = close

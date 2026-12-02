@@ -67,4 +67,9 @@ class ApplicationEngine:
                     if layered_memory_worker is not None:
                         await layered_memory_worker.stop()
                 finally:
-                    self._started = False
+                    try:
+                        github_client = getattr(self.dependencies, "github_client", None)
+                        if github_client is not None:
+                            await github_client.aclose()
+                    finally:
+                        self._started = False

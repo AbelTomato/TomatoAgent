@@ -10,6 +10,50 @@ fn chat_config_requires_http_endpoint_and_model_without_exposing_credentials() {
 }
 
 #[test]
+fn github_credentials_are_separate_and_status_never_returns_the_secret() {
+    let provider = TestCredentialStore(Mutex::new(Some("provider-secret".into())));
+    let github = TestGitHubCredentialStore(Mutex::new(None));
+
+    github.set("github-personal-access-token").unwrap();
+    let status = github_credential_status(&github).unwrap();
+    let serialized = serde_json::to_string(&status).unwrap();
+
+    assert!(status.configured);
+    assert_eq!(provider.get().unwrap().as_deref(), Some("provider-secret"));
+    assert!(!serialized.contains("github-personal-access-token"));
+    assert_eq!(serialized, "{\"configured\":true}");
+    github.delete().unwrap();
+    assert!(!github_credential_status(&github).unwrap().configured);
+    assert_eq!(provider.get().unwrap().as_deref(), Some("provider-secret"));
+}
+
+#[test]
+fn github_remote_read_payload_is_narrow_and_omits_authentication_material() {
+    let input = GitHubRemoteReadInput {
+        operation: GitHubRemoteReadOperation::FetchPullRequest,
+        repo_id: "repo-id".into(),
+        etag: Some("\"pr-v1\"".into()),
+        cursor: None,
+        state: None,
+        number: Some(7),
+    };
+    input.validate().unwrap();
+    let payload = serde_json::to_value(&input).unwrap();
+    assert_eq!(payload["operation"], "fetch_pull_request");
+    assert_eq!(payload["repo_id"], "repo-id");
+    assert_eq!(payload["number"], 7);
+    assert!(payload.get("credential").is_none());
+    assert!(payload.get("token").is_none());
+    assert!(!payload.as_object().unwrap().contains_key("state"));
+
+    let invalid = GitHubRemoteReadInput {
+        number: None,
+        ..input
+    };
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
 fn sqlite_history_survives_reopening_and_uses_utc_timestamps() {
     let path = std::env::temp_dir().join(format!("desktop-chat-{}.db", uuid::Uuid::new_v4()));
     let session_id;
@@ -587,6 +631,7 @@ fn test_runtime(provider: Arc<dyn ChatProvider>) -> ChatRuntime {
         ))),
         config_path: PathBuf::new(),
         credentials: Arc::new(TestCredentialStore(Mutex::new(Some("test-key".into())))),
+        github_credentials: Arc::new(TestGitHubCredentialStore(Mutex::new(None))),
         generation: Arc::new(Mutex::new(None)),
         connection_test_cancellation: Arc::new(Mutex::new(None)),
         provider,

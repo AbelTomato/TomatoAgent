@@ -12,6 +12,134 @@ pub fn desktop_chat_status(runtime: tauri::State<'_, ChatRuntime>) -> ChatStatus
     }
 }
 
+#[derive(Serialize)]
+pub struct GitHubCredentialStatus {
+    pub configured: bool,
+}
+
+pub fn github_credential_status(
+    store: &dyn GitHubCredentialStore,
+) -> Result<GitHubCredentialStatus, String> {
+    Ok(GitHubCredentialStatus {
+        configured: store.get()?.is_some_and(|value| !value.is_empty()),
+    })
+}
+
+#[tauri::command]
+pub fn desktop_github_credential_status(
+    runtime: tauri::State<'_, ChatRuntime>,
+) -> Result<GitHubCredentialStatus, String> {
+    github_credential_status(runtime.github_credentials.as_ref())
+}
+
+#[tauri::command]
+pub fn desktop_github_configure_credential(
+    runtime: tauri::State<'_, ChatRuntime>,
+    token: String,
+) -> Result<GitHubCredentialStatus, String> {
+    if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_whitespace) {
+        return Err("GitHub 凭据无效".into());
+    }
+    runtime.github_credentials.set(&token)?;
+    github_credential_status(runtime.github_credentials.as_ref())
+}
+
+#[tauri::command]
+pub fn desktop_github_delete_credential(
+    runtime: tauri::State<'_, ChatRuntime>,
+) -> Result<GitHubCredentialStatus, String> {
+    runtime.github_credentials.delete()?;
+    github_credential_status(runtime.github_credentials.as_ref())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHubRemoteReadOperation {
+    RefreshRepository,
+    ListPullRequests,
+    FetchPullRequest,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(
+    rename_all(deserialize = "camelCase", serialize = "snake_case"),
+    deny_unknown_fields
+)]
+pub struct GitHubRemoteReadInput {
+    pub operation: GitHubRemoteReadOperation,
+    pub repo_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
+}
+
+impl GitHubRemoteReadInput {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.repo_id.trim().is_empty()
+            || self.repo_id.len() > 64
+            || self.etag.as_ref().is_some_and(|value| {
+                value.len() > 512 || value.contains('\r') || value.contains('\n')
+            })
+            || self
+                .cursor
+                .as_ref()
+                .is_some_and(|value| value.len() > 6 || !value.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Err("GitHub 请求参数无效".into());
+        }
+        match self.operation {
+            GitHubRemoteReadOperation::RefreshRepository => {
+                if self.cursor.is_some() || self.state.is_some() || self.number.is_some() {
+                    return Err("GitHub 请求参数无效".into());
+                }
+            }
+            GitHubRemoteReadOperation::ListPullRequests => {
+                if self.number.is_some()
+                    || self
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| !matches!(state.as_str(), "open" | "closed" | "all"))
+                {
+                    return Err("GitHub 请求参数无效".into());
+                }
+            }
+            GitHubRemoteReadOperation::FetchPullRequest => {
+                if self.number.is_none_or(|number| number == 0)
+                    || self.cursor.is_some()
+                    || self.state.is_some()
+                {
+                    return Err("GitHub 请求参数无效".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_github_remote_read(
+    runtime: tauri::State<'_, ChatRuntime>,
+    engine: tauri::State<'_, std::sync::Arc<crate::engine::EngineManager>>,
+    input: GitHubRemoteReadInput,
+) -> Result<serde_json::Value, String> {
+    input.validate()?;
+    let token = runtime
+        .github_credentials
+        .get()?
+        .filter(|value| !value.is_empty())
+        .ok_or("请先配置 GitHub 凭据")?;
+    let body = serde_json::to_value(input).map_err(|_| "GitHub 请求参数无效".to_string())?;
+    let engine = engine.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || engine.github_remote_read(&token, body))
+        .await
+        .map_err(|_| "GitHub 请求失败".to_string())?
+}
+
 #[tauri::command]
 pub fn desktop_chat_history_source(
     runtime: tauri::State<'_, ChatRuntime>,

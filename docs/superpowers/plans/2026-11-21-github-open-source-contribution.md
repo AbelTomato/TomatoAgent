@@ -205,12 +205,14 @@ Task 3 implementation boundary: pinned workspace preparation requires Git 2.31 o
 - `GitHubCredentialStore.get()/set()/delete()` uses a dedicated Rust Keyring entry; Python receives the credential only transiently over the authenticated local bridge for an API request, while status/list/UI models expose only an opaque configured flag.
 - Transport has finite timeout, response-size and page limits; `304`/ETag and rate-limit/reset metadata are explicit results, not hidden retries.
 
-- [ ] **Step 1: Add fake transport tests** for pagination, ETag unchanged result, API errors, rate limits, oversized responses, malformed identities and timeout classification; no network is used.
-- [ ] **Step 2: Add Keyring tests** proving GitHub credentials are independent from Provider credentials, never returned by status/list APIs, and never included in debug output or command arguments.
-- [ ] **Step 3: Implement read-only endpoints** to bind/unbind repository identity, refresh repository metadata and list/fetch PR context; require local project binding and validate `owner/repo` and PR number server-side.
-- [ ] **Step 4: Persist remote PR facts as versioned observations** and enqueue normalized Trigger records using stable IDs; never store Authorization headers or full raw HTTP error bodies.
-- [ ] **Step 5: Test** public repository access without a token and configured private-repository access through a fake credential provider; preserve a read-only permission set.
-- [ ] **Step 6: Run** `../backend/.venv/bin/python -m pytest tests/test_github_client.py tests/test_github_api.py -q` and targeted Rust Keyring/bridge tests.
+- [x] **Step 1: Add fake transport tests** for pagination, ETag unchanged result, API errors, rate limits, oversized responses, malformed identities and timeout classification; no network is used.
+- [x] **Step 2: Add Keyring tests** proving GitHub credentials are independent from Provider credentials, never returned by status/list APIs, and never included in debug output or command arguments.
+- [x] **Step 3: Implement read-only endpoints** to bind/list repository identity, refresh repository metadata and list/fetch PR context; require an attached desktop client for bindings and local reads, validate `owner/repo` and PR numbers server-side, and verify the registered project/workspace scope. Rebinding/unlinking remains deferred because Task 1 defines bindings as immutable and child records are retained.
+- [x] **Step 4: Persist remote PR facts as versioned observations and enqueue normalized Trigger records atomically** using stable IDs; never store Authorization headers, configured credentials, PR bodies or full raw HTTP error bodies.
+- [x] **Step 5: Test** public repository access without a token and configured private-repository access through a fake credential provider; preserve a read-only permission set.
+- [x] **Step 6: Run** GitHub client/API/repository/Trigger tests plus targeted Rust Keyring/bridge tests.
+
+Task 4 boundary: Python owns read-only GitHub transport and durable metadata. The desktop stores a separate GitHub credential in Keyring and forwards it only in an authenticated loopback header for a fixed read operation. No real GitHub request or native Keyring operation was performed during tests; review drafts and write actions remain later tasks.
 
 ### Task 5：实现 Trigger Inbox 与 Router 的幂等路由/恢复
 

@@ -13,6 +13,10 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             chat::desktop_chat_status,
+            chat::desktop_github_credential_status,
+            chat::desktop_github_configure_credential,
+            chat::desktop_github_delete_credential,
+            chat::desktop_github_remote_read,
             chat::desktop_chat_history_source,
             chat::desktop_chat_pick_project_directory,
             chat::desktop_chat_projects,

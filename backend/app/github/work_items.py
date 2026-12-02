@@ -68,6 +68,8 @@ class WorkItemService:
             item = await self.repository.get_work_item(work_item_id)
             if item is None:
                 raise KeyError("work_item_not_found")
+            if item.kind == "pull_request" and item.snapshot_id is None:
+                raise ValueError("work_item_context_not_pinned")
             if item.snapshot_id is not None:
                 snapshot = await self.repository.get_snapshot(item.snapshot_id)
                 if snapshot is None or snapshot.repo_id != item.repo_id:

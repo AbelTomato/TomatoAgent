@@ -6,6 +6,7 @@ pub struct ChatRuntime {
     pub config: Arc<Mutex<Option<ChatConfig>>>,
     pub config_path: PathBuf,
     pub credentials: Arc<dyn CredentialStore>,
+    pub github_credentials: Arc<dyn GitHubCredentialStore>,
     pub generation: Arc<Mutex<Option<Generation>>>,
     pub connection_test_cancellation: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub provider: Arc<dyn ChatProvider>,
@@ -171,6 +172,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<ChatRuntime, String> {
     std::fs::create_dir_all(&root).map_err(|_| "无法创建聊天数据目录".to_string())?;
     let store = ChatStore::open(&root.join("chat.sqlite3"))?;
     let credentials: Arc<dyn CredentialStore> = Arc::new(NativeCredentialStore);
+    let github_credentials: Arc<dyn GitHubCredentialStore> = Arc::new(NativeGitHubCredentialStore);
     let config_path = root.join("model.json");
     let config = if config_path.exists() {
         let bytes = std::fs::read(&config_path).map_err(|_| "无法读取模型设置".to_string())?;
@@ -185,6 +187,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<ChatRuntime, String> {
         config: Arc::new(Mutex::new(config)),
         config_path,
         credentials,
+        github_credentials,
         provider: Arc::new(OpenAiChatProvider),
         generation: Arc::new(Mutex::new(None)),
         connection_test_cancellation: Arc::new(Mutex::new(None)),

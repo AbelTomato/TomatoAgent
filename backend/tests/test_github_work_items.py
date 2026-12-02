@@ -23,6 +23,15 @@ from app.sessions.repository import SessionRepository
 from app.workspaces.service import WorkspaceService
 
 
+async def pin_repository_context(github, repo_id, snapshot_id="test-snapshot"):
+    snapshot = RepoSnapshot(
+        snapshot_id=snapshot_id, repo_id=repo_id, commit_sha="a" * 40, tree_sha="b" * 40,
+        profile_schema_version=1, profile={"files": []}, profile_digest="c" * 64,
+        created_at=datetime.now(timezone.utc),
+    )
+    await github.upsert_snapshot(snapshot)
+
+
 @pytest.mark.asyncio
 async def test_git_runner_cancellation_terminates_child_process(tmp_path):
     if os.name == "nt":
@@ -184,8 +193,28 @@ async def test_open_pins_immutable_snapshot_provenance_and_rejects_missing(servi
 
 
 @pytest.mark.asyncio
+async def test_pull_request_session_waits_until_repository_snapshot_is_pinned(services):
+    service, github, _, _ = services
+    item = await service.open("repo-1", "github-pr:await-snapshot", "pull_request", "PR")
+    with pytest.raises(ValueError, match="work_item_context_not_pinned"):
+        await service.ensure_session(item.work_item_id)
+    assert (await github.get_work_item(item.work_item_id)).session_id is None
+
+    snapshot = RepoSnapshot(snapshot_id="late-repo-snapshot", repo_id="repo-1", commit_sha="a" * 40,
+        tree_sha="b" * 40, profile_schema_version=1, profile={"files": []}, profile_digest="c" * 64,
+        created_at=datetime.now(timezone.utc))
+    await github.upsert_snapshot(snapshot)
+    pinned = await service.open("repo-1", item.thread_key, "pull_request", "PR")
+    assert pinned.snapshot_id == snapshot.snapshot_id
+    session = await service.ensure_session(item.work_item_id)
+    assert session is not None
+
+
+@pytest.mark.asyncio
 async def test_ensure_session_is_one_per_work_item_and_repo_scoped(services):
-    service, _, _, _ = services
+    service, github, _, _ = services
+    await pin_repository_context(github, "repo-1")
+    await pin_repository_context(github, "repo-2", "other-repo-snapshot")
     one = await service.open("repo-1", "github-pr:1", "pull_request", "One")
     two = await service.open("repo-1", "github-pr:2", "pull_request", "Two")
     other_repo = await service.open("repo-2", "github-pr:1", "pull_request", "Other")
@@ -200,6 +229,7 @@ async def test_ensure_session_is_one_per_work_item_and_repo_scoped(services):
 @pytest.mark.asyncio
 async def test_separate_service_instances_concurrently_ensure_one_session(services):
     service, github, sessions, runs = services
+    await pin_repository_context(github, "repo-1")
     item = await service.open("repo-1", "github-pr:cross-instance", "pull_request", "Cross instance")
     other = WorkItemService(github, sessions, runs=runs, workspaces=service.workspaces)
     results = await asyncio.gather(service.ensure_session(item.work_item_id), other.ensure_session(item.work_item_id))
@@ -209,6 +239,7 @@ async def test_separate_service_instances_concurrently_ensure_one_session(servic
 @pytest.mark.asyncio
 async def test_stale_coordinator_reuses_session_bound_before_its_first_transaction(services):
     service, github, sessions, runs = services
+    await pin_repository_context(github, "repo-1")
     item = await service.open("repo-1", "github-pr:stale-coordinator", "pull_request", "Stale coordinator")
     stale_item = await github.get_work_item(item.work_item_id)
     winner = await service.ensure_session(item.work_item_id)
@@ -306,7 +337,7 @@ async def test_concurrent_store_initialization_is_migration_safe(tmp_path):
     await asyncio.gather(*(GitHubRepositoryStore(path).init() for _ in range(8)))
     async with aiosqlite.connect(path) as db:
         rows = await db.execute_fetchall("SELECT version FROM github_schema_migrations ORDER BY version")
-    assert [row[0] for row in rows] == [1, 2]
+    assert [row[0] for row in rows] == [1, 2, 3]
 
 
 @pytest.mark.asyncio
@@ -679,7 +710,7 @@ async def test_git_workspace_cleanup_can_retry_after_store_removal_failure(servi
 @pytest.mark.asyncio
 async def test_lifecycle_mapping_preserves_run_authority_and_unknown_side_effect_waits(services):
     service, _, _, runs = services
-    item = await service.open("repo-1", "github-pr:11", "pull_request", "Lifecycle")
+    item = await service.open("repo-1", "github-issue:11", "issue", "Lifecycle")
     session = await service.ensure_session(item.work_item_id)
     item = await services[1].get_work_item(item.work_item_id)
     run = await runs.create_session_run(session.id, "assistant", {"message": "x"}, service.managed_repo_1, "request-11")

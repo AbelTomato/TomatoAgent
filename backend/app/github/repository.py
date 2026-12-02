@@ -1,4 +1,6 @@
 import json
+import hashlib
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -78,6 +80,20 @@ class GitHubRepositoryStore:
                     status TEXT NOT NULL DEFAULT 'pending',
                     UNIQUE(source, dedupe_key)
                 )""",
+                """CREATE TABLE IF NOT EXISTS github_remote_repository_observations (
+                    repo_id TEXT PRIMARY KEY REFERENCES github_repositories(repo_id) ON DELETE RESTRICT,
+                    etag TEXT,
+                    observation_json TEXT NOT NULL,
+                    observed_at TEXT NOT NULL
+                )""",
+                """CREATE TABLE IF NOT EXISTS github_pull_request_observations (
+                    repo_id TEXT NOT NULL REFERENCES github_repositories(repo_id) ON DELETE RESTRICT,
+                    number INTEGER NOT NULL,
+                    version INTEGER NOT NULL,
+                    observation_json TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    PRIMARY KEY(repo_id, number)
+                )""",
             ):
                 await db.execute(statement)
             await db.execute(
@@ -95,6 +111,9 @@ class GitHubRepositoryStore:
                     if name not in columns:
                         await db.execute(f"ALTER TABLE github_work_items ADD COLUMN {name} {definition}")
                 await db.execute("INSERT INTO github_schema_migrations(version, applied_at) VALUES(2, ?)", (_now(),))
+            migrations = {row[0] for row in await (await db.execute("SELECT version FROM github_schema_migrations")).fetchall()}
+            if 3 not in migrations:
+                await db.execute("INSERT INTO github_schema_migrations(version, applied_at) VALUES(3, ?)", (_now(),))
             await db.commit()
 
     async def bind_repository(self, record: RepositoryBinding) -> RepositoryBinding:
@@ -132,6 +151,236 @@ class GitHubRepositoryStore:
                 (repo_id,),
             )).fetchone()
         return RepositoryBinding(repo_id=row[0], repository=row[1], project_id=row[2], workspace_id=row[3]) if row else None
+
+    async def get_repository_by_name(self, repository: str) -> RepositoryBinding | None:
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT repo_id,repository,project_id,workspace_id FROM github_repositories WHERE repository=?",
+                (repository,),
+            )).fetchone()
+        return RepositoryBinding(repo_id=row[0], repository=row[1], project_id=row[2], workspace_id=row[3]) if row else None
+
+    async def list_repositories(self) -> list[RepositoryBinding]:
+        async with self._connect() as db:
+            rows = await db.execute_fetchall(
+                "SELECT repo_id,repository,project_id,workspace_id FROM github_repositories ORDER BY created_at,repo_id"
+            )
+        return [RepositoryBinding(repo_id=row[0], repository=row[1], project_id=row[2], workspace_id=row[3])
+                for row in rows]
+
+    async def upsert_remote_repository(self, repo_id: str, observation: dict, etag: str | None) -> dict:
+        if etag is not None and (not isinstance(etag, str) or len(etag) > 512 or "\r" in etag or "\n" in etag):
+            raise ValueError("invalid_etag")
+        payload_json = _bounded_public_json(observation)
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            binding = await (await db.execute(
+                "SELECT repository FROM github_repositories WHERE repo_id=?", (repo_id,)
+            )).fetchone()
+            if binding is None:
+                raise KeyError("repository_not_found")
+            if observation.get("repository", "").casefold() != binding[0].casefold():
+                raise GitHubRepositoryConflict("remote_repository_identity_conflict")
+            await db.execute(
+                "INSERT INTO github_remote_repository_observations(repo_id,etag,observation_json,observed_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(repo_id) DO UPDATE SET etag=excluded.etag, "
+                "observation_json=excluded.observation_json,observed_at=excluded.observed_at",
+                (repo_id, etag, payload_json, _now()),
+            )
+        return observation
+
+    async def get_remote_repository_observation(self, repo_id: str) -> dict | None:
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT etag,observation_json FROM github_remote_repository_observations WHERE repo_id=?",
+                (repo_id,),
+            )).fetchone()
+        return {"etag": row[0], "observation": json.loads(row[1])} if row else None
+
+    async def upsert_pull_request_observation(self, repo_id: str, observation: dict) -> tuple[dict, bool]:
+        payload_json = _validate_pull_request_observation(observation)
+        number = observation["number"]
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            binding = await (await db.execute(
+                "SELECT repository FROM github_repositories WHERE repo_id=?", (repo_id,)
+            )).fetchone()
+            if binding is None:
+                raise KeyError("repository_not_found")
+            expected_url = f"https://github.com/{binding[0]}/pull/{number}"
+            if observation["html_url"].casefold() != expected_url.casefold():
+                raise GitHubRepositoryConflict("pull_request_repository_mismatch")
+            row = await (await db.execute(
+                "SELECT version,observation_json FROM github_pull_request_observations WHERE repo_id=? AND number=?",
+                (repo_id, number),
+            )).fetchone()
+            if row and row[1] == payload_json:
+                return observation | {"version": row[0]}, False
+            version = row[0] + 1 if row else 1
+            await db.execute(
+                "INSERT INTO github_pull_request_observations(repo_id,number,version,observation_json,observed_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(repo_id,number) DO UPDATE SET version=excluded.version, "
+                "observation_json=excluded.observation_json,observed_at=excluded.observed_at",
+                (repo_id, number, version, payload_json, _now()),
+            )
+        return observation | {"version": version}, True
+
+    async def observe_pull_request_and_enqueue_trigger(self, repo_id: str, observation: dict, *,
+                                                        occurred_at: datetime, observed_at: datetime | None = None):
+        observed_at = observed_at or datetime.now(timezone.utc)
+        if (observed_at.tzinfo is None or observed_at.utcoffset() is None
+                or occurred_at.tzinfo is None or occurred_at.utcoffset() is None):
+            raise ValueError("pull_request_timestamps_must_be_timezone_aware")
+        payload_json = _validate_pull_request_observation(observation)
+        requested_updated_at = observation["updated_at"]
+        number = observation["number"]
+        now = _now()
+        thread_key = f"github-pr:{number}"
+        async with self._connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            binding = await (await db.execute(
+                "SELECT repository FROM github_repositories WHERE repo_id=?", (repo_id,)
+            )).fetchone()
+            if binding is None:
+                raise KeyError("repository_not_found")
+            expected_url = f"https://github.com/{binding[0]}/pull/{number}"
+            if observation["html_url"].casefold() != expected_url.casefold():
+                raise GitHubRepositoryConflict("pull_request_repository_mismatch")
+
+            current = await (await db.execute(
+                "SELECT version,observation_json,observed_at FROM github_pull_request_observations "
+                "WHERE repo_id=? AND number=?",
+                (repo_id, number),
+            )).fetchone()
+            if current is not None:
+                prior_observation = json.loads(current[1])
+                prior_observed_at = _parse_datetime(current[2])
+                prior_updated_at = _parse_datetime(prior_observation["updated_at"])
+                incoming_updated_at = _parse_datetime(observation["updated_at"])
+                if observed_at < prior_observed_at or incoming_updated_at < prior_updated_at:
+                    observation = prior_observation
+                    payload_json = current[1]
+            changed = current is None or current[1] != payload_json
+            version = (current[0] + 1) if current and changed else (current[0] if current else 1)
+            digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
+            dedupe_key = f"pr:{number}:{digest}"
+            if changed:
+                await db.execute(
+                    "INSERT INTO github_pull_request_observations(repo_id,number,version,observation_json,observed_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(repo_id,number) DO UPDATE SET version=excluded.version, "
+                    "observation_json=excluded.observation_json,observed_at=excluded.observed_at",
+                    (repo_id, number, version, payload_json, _datetime(observed_at)),
+                )
+
+            item_row = await (await db.execute(
+                "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,"
+                "commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
+                "FROM github_work_items WHERE repo_id=? AND thread_key=?", (repo_id, thread_key),
+            )).fetchone()
+            snapshot_row = await (await db.execute(
+                "SELECT snapshot_id,commit_sha,profile_digest FROM github_repo_snapshots "
+                "WHERE repo_id=? ORDER BY created_at DESC,snapshot_id DESC LIMIT 1", (repo_id,),
+            )).fetchone()
+            if item_row is None:
+                item = WorkItem(
+                    work_item_id=str(uuid4()), repo_id=repo_id, thread_key=thread_key,
+                    kind="pull_request", title=observation["title"], status="open", session_id=None,
+                    snapshot_id=snapshot_row[0] if snapshot_row else None,
+                    commit_sha=snapshot_row[1] if snapshot_row else None,
+                    profile_digest=snapshot_row[2] if snapshot_row else None,
+                    created_at=_parse_datetime(now), updated_at=_parse_datetime(now),
+                )
+                await db.execute(
+                    "INSERT INTO github_work_items(work_item_id,repo_id,thread_key,kind,title,status,snapshot_id,"
+                    "commit_sha,profile_digest,created_at,updated_at) VALUES(?,?,?,'pull_request',?,'open',?,?,?,?,?)",
+                    (item.work_item_id, repo_id, thread_key, observation["title"],
+                     item.snapshot_id, item.commit_sha, item.profile_digest, now, now),
+                )
+                item_row = (item.work_item_id, repo_id, thread_key, "pull_request", observation["title"],
+                            "open", None, None, 0, item.snapshot_id, item.commit_sha, item.profile_digest,
+                            "ready", None, now, now)
+            elif item_row[3] != "pull_request":
+                raise GitHubRepositoryConflict("work_item_kind_conflict")
+            elif (item_row[9] is None and snapshot_row is not None and item_row[6] is None
+                  and item_row[7] is None and item_row[12] == "ready" and item_row[13] is None):
+                await db.execute(
+                    "UPDATE github_work_items SET snapshot_id=?,commit_sha=?,profile_digest=?,version=version+1,updated_at=? "
+                    "WHERE work_item_id=?",
+                    (snapshot_row[0], snapshot_row[1], snapshot_row[2], now, item_row[0]),
+                )
+                item_row = await (await db.execute(
+                    "SELECT work_item_id,repo_id,thread_key,kind,title,status,session_id,run_id,version,snapshot_id,"
+                    "commit_sha,profile_digest,binding_state,pending_session_id,created_at,updated_at "
+                    "FROM github_work_items WHERE work_item_id=?", (item_row[0],),
+                )).fetchone()
+            item = _work_item(item_row)
+
+            prior = await (await db.execute(
+                "SELECT trigger_id,work_item_id,status,received_at FROM github_triggers "
+                "WHERE source='github' AND dedupe_key=?", (dedupe_key,),
+            )).fetchone()
+            if prior is None:
+                trigger_id = str(uuid4())
+                received_at = datetime.now(timezone.utc)
+                event_type = "pull_request.closed" if observation["state"] == "closed" else "pull_request.updated"
+                payload = {
+                    "number": number,
+                    "observation_version": version,
+                    "state": observation["state"],
+                    "draft": observation["draft"],
+                    "base_sha": observation["base_sha"],
+                    "head_sha": observation["head_sha"],
+                }
+                trigger = Trigger(
+                    trigger_id=trigger_id, source="github", external_event_id=dedupe_key,
+                    client_request_id=None, repo_id=repo_id, thread_key=thread_key,
+                    event_type=event_type,
+                    occurred_at=(occurred_at if observation["updated_at"] == requested_updated_at
+                                 else _parse_datetime(observation["updated_at"].replace("Z", "+00:00"))),
+                    received_at=received_at,
+                    payload=payload, schema_version=1,
+                )
+                await db.execute(
+                    "INSERT INTO github_triggers(trigger_id,source,dedupe_key,external_event_id,client_request_id,"
+                    "repo_id,thread_key,event_type,occurred_at,received_at,payload_json,schema_version,work_item_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (trigger.trigger_id, trigger.source, trigger.dedupe_key, trigger.external_event_id,
+                     trigger.client_request_id, trigger.repo_id, trigger.thread_key, trigger.event_type,
+                     _datetime(trigger.occurred_at), _datetime(trigger.received_at), _json(trigger.payload),
+                     trigger.schema_version, item.work_item_id),
+                )
+                receipt = TriggerReceipt(trigger_id=trigger.trigger_id, work_item_id=item.work_item_id,
+                    status="pending", created_at=trigger.received_at)
+            else:
+                receipt = TriggerReceipt(trigger_id=prior[0], work_item_id=prior[1], status=prior[2],
+                    created_at=_parse_datetime(prior[3]))
+        return observation | {"version": version}, changed, receipt
+
+    async def get_pull_request_observation(self, repo_id: str, number: int) -> dict | None:
+        async with self._connect() as db:
+            row = await (await db.execute(
+                "SELECT version,observation_json FROM github_pull_request_observations WHERE repo_id=? AND number=?",
+                (repo_id, number),
+            )).fetchone()
+        return json.loads(row[1]) | {"version": row[0]} if row else None
+
+    async def list_pull_request_observations(self, repo_id: str, *, limit: int = 100,
+                                             before_number: int | None = None) -> list[dict]:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid_pull_request_observation_limit")
+        if before_number is not None and (type(before_number) is not int or before_number < 1):
+            raise ValueError("invalid_pull_request_observation_cursor")
+        async with self._connect() as db:
+            predicate = "repo_id=?"
+            parameters: tuple = (repo_id,)
+            if before_number is not None:
+                predicate += " AND number<?"
+                parameters += (before_number,)
+            rows = await db.execute_fetchall(
+                "SELECT version,observation_json FROM github_pull_request_observations "
+                f"WHERE {predicate} ORDER BY number DESC LIMIT ?", parameters + (limit,)
+            )
+        return [json.loads(row[1]) | {"version": row[0]} for row in rows]
 
     async def upsert_snapshot(self, snapshot: RepoSnapshot) -> RepoSnapshot:
         async with self._connect() as db:
@@ -462,6 +711,51 @@ def _work_item(row):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _bounded_public_json(value: dict) -> str:
+    if not isinstance(value, dict):
+        raise ValueError("invalid_remote_observation")
+
+    sensitive = {"authorization", "apikey", "credential", "password", "secret", "token"}
+
+    def check(item):
+        if isinstance(item, dict):
+            for key, child in item.items():
+                normalized = "".join(character for character in str(key).lower() if character.isalnum())
+                if any(marker in normalized for marker in sensitive):
+                    raise ValueError("remote_observation_contains_sensitive_field")
+                check(child)
+        elif isinstance(item, list):
+            for child in item:
+                check(child)
+
+    check(value)
+    encoded = _json(value)
+    if len(encoded.encode("utf-8")) > 64 * 1024:
+        raise ValueError("remote_observation_too_large")
+    return encoded
+
+
+def _validate_pull_request_observation(value: dict) -> str:
+    required = {"number", "title", "state", "draft", "html_url", "updated_at", "base_sha", "head_sha"}
+    if (not isinstance(value, dict) or set(value) != required
+            or type(value["number"]) is not int or value["number"] < 1
+            or not isinstance(value["title"], str) or not value["title"] or len(value["title"]) > 1000
+            or not isinstance(value["state"], str) or value["state"] not in {"open", "closed"}
+            or type(value["draft"]) is not bool
+            or not isinstance(value["html_url"], str) or len(value["html_url"]) > 2048
+            or not isinstance(value["updated_at"], str) or len(value["updated_at"]) > 100
+            or not isinstance(value["base_sha"], str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value["base_sha"])
+            or not isinstance(value["head_sha"], str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value["head_sha"])):
+        raise ValueError("invalid_pull_request_observation")
+    try:
+        updated_at = datetime.fromisoformat(value["updated_at"].replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("invalid_pull_request_observation") from exc
+    if updated_at.tzinfo is None or updated_at.utcoffset() is None:
+        raise ValueError("invalid_pull_request_observation")
+    return _bounded_public_json(value)
 
 
 def _now():
