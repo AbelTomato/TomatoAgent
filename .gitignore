@@ -10,7 +10,8 @@ desktop/ui/dist/
 backend/dist/
 backend/build/
 desktop/tomato-agent-engine.spec
-desktop/:LOCALAPPDATA/
+# Rust target dir left by a broken %LOCALAPPDATA% expansion (full-width colon).
+desktop/*LOCALAPPDATA*/
 .env
 .env.*
 logs/
@@ -26,3 +27,5 @@ openspec/
 !backend/.env.example
 
 docs/local/
+# WorkBuddy agent workspace data: local notes, not product code.
+.workbuddy-ai/
